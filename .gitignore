@@ -11,6 +11,7 @@ __pycache__/
 
 # Rust build artifacts & compiled Windows binaries (publish via GitHub Releases)
 desktop/target/
+dist/
 *.exe
 *.dll
 *.pdb

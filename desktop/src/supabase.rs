@@ -202,20 +202,26 @@ pub fn load_supabase_config(project_root: &Path) -> Option<SupabaseConfig> {
         }
     }
 
-    let get_val = |k: &str| -> String {
+    let get_val = |k: &str, embedded: Option<&'static str>| -> String {
         std::env::var(k)
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| env_map.get(k).cloned())
+            .or_else(|| embedded.map(|s| s.to_string()).filter(|s| !s.trim().is_empty()))
             .unwrap_or_default()
             .trim()
             .to_string()
     };
 
-    let url = get_val("SUPABASE_URL").trim_end_matches('/').to_string();
-    let anon_key = get_val("SUPABASE_ANON_KEY");
+    let url = get_val("SUPABASE_URL", option_env!("DRIVE_VAULT_SUPABASE_URL"))
+        .trim_end_matches('/')
+        .to_string();
+    let anon_key = get_val(
+        "SUPABASE_ANON_KEY",
+        option_env!("DRIVE_VAULT_SUPABASE_ANON_KEY"),
+    );
     let bucket = {
-        let b = get_val("SUPABASE_BUCKET");
+        let b = get_val("SUPABASE_BUCKET", option_env!("DRIVE_VAULT_SUPABASE_BUCKET"));
         if b.is_empty() {
             "drive-vault".to_string()
         } else {

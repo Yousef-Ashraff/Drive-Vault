@@ -19,7 +19,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
-use wry::{DragDropEvent, WebViewBuilder};
+use wry::{DragDropEvent, WebContext, WebViewBuilder};
 
 use crate::auth::AuthManager;
 use crate::metadata::MetadataStore;
@@ -80,7 +80,16 @@ fn resolve_project_dirs() -> (PathBuf, PathBuf) {
                     return (candidate2, proj_root.join("app_data"));
                 }
             }
-            // 3. Default to creating <exe_dir>\data next to the executable
+            // 3. End-user standalone install: store runtime data in %LOCALAPPDATA%\DriveVault
+            if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+                let user_root = PathBuf::from(local_app_data).join("DriveVault");
+                let data = user_root.join("data");
+                let app_data = user_root.join("app_data");
+                let _ = fs::create_dir_all(&data);
+                let _ = fs::create_dir_all(&app_data);
+                return (data, app_data);
+            }
+            // 4. Fallback: create <exe_dir>\data next to the executable
             let _ = fs::create_dir_all(&candidate1);
             return (candidate1, exe_dir.join("app_data"));
         }
@@ -127,7 +136,11 @@ fn main() {
         .build(&event_loop)
         .expect("Failed to create desktop window");
 
-    let webview = WebViewBuilder::new()
+    let webview_data_dir = app_data_dir.join("webview2");
+    let _ = fs::create_dir_all(&webview_data_dir);
+    let mut web_context = WebContext::new(Some(webview_data_dir));
+
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
         .with_drag_drop_handler(move |event| {
             match event {
