@@ -1,0 +1,1169 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use url::Url;
+
+use crate::auth::{AuthManager, PublicUser};
+use crate::clipboard::read_clipboard_paths;
+use crate::metadata::MetadataStore;
+use crate::progress::{ProgressGuard, ProgressTracker};
+use crate::search::{suggest_items, HistoryManager};
+use crate::storage::{
+    apply_folder_upload, create_folder, delete_item, download_file_to, download_folder_as_zip,
+    download_folder_copy, enrich_files_with_audit, enrich_folders_with_audit,
+    enrich_metadata_with_audit, get_metadata, inspect_folder_upload, list_folder_files,
+    list_root_folders, upload_files_to_folder,
+};
+use crate::supabase::SupabaseBackend;
+use crate::undo::{UndoAction, UndoManager};
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub auth: AuthManager,
+    pub history: HistoryManager,
+    pub metadata: MetadataStore,
+    pub supabase: Option<SupabaseBackend>,
+    pub progress: ProgressTracker,
+    pub undo: UndoManager,
+}
+
+#[derive(Deserialize)]
+struct SignUpReq {
+    username: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct SignInReq {
+    identifier: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct CreateFolderReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RecordRecentReq {
+    query: String,
+    item_type: Option<String>,
+    relative_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApplyFolderUploadReq {
+    source_path: String,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+struct InspectFolderPathReq {
+    source_path: String,
+}
+
+#[derive(Deserialize)]
+struct PickFilesUploadReq {
+    folder_path: String,
+}
+
+#[derive(Deserialize)]
+struct UploadFilePathsReq {
+    folder_path: String,
+    source_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct DownloadReq {
+    path: String,
+    format: Option<String>, // "file" | "zip" | "folder"
+}
+
+#[derive(Deserialize)]
+struct RevealReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+fn json_response(status: u16, body: &impl Serialize) -> Response<std::io::Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap();
+    Response::from_data(bytes)
+        .with_status_code(StatusCode(status))
+        .with_header(header)
+}
+
+fn err_response(status: u16, msg: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(status, &ErrorBody { error: msg.into() })
+}
+
+fn html_response(html: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let header = Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap();
+    Response::from_data(html.as_bytes().to_vec())
+        .with_status_code(StatusCode(200))
+        .with_header(header)
+}
+
+fn parse_query_params(raw_url: &str) -> (String, HashMap<String, String>) {
+    let full = format!("http://127.0.0.1{}", raw_url);
+    match Url::parse(&full) {
+        Ok(parsed) => {
+            let path = parsed.path().to_string();
+            let params: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            (path, params)
+        }
+        Err(_) => (raw_url.to_string(), HashMap::new()),
+    }
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T, String> {
+    let mut body = String::new();
+    req.as_reader()
+        .read_to_string(&mut body)
+        .map_err(|e| format!("Failed to read request body: {e}"))?;
+    serde_json::from_str::<T>(&body).map_err(|e| format!("Invalid JSON body: {e}"))
+}
+
+fn get_auth_token(req: &Request) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-auth-token"))
+        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+struct ActiveAuth {
+    token: String,
+    user: PublicUser,
+}
+
+fn require_auth(state: &AppState, req: &Request) -> Result<ActiveAuth, String> {
+    let token = get_auth_token(req).ok_or_else(|| "Unauthorized".to_string())?;
+    if let Some(ref sb) = state.supabase {
+        let sess = sb
+            .get_session(&token)
+            .ok_or_else(|| "Session expired. Please sign in again.".to_string())?;
+        Ok(ActiveAuth {
+            token: sess.access_token,
+            user: sess.user,
+        })
+    } else {
+        let user = state
+            .auth
+            .get_session(&token)
+            .ok_or_else(|| "Session expired. Please sign in again.".to_string())?;
+        Ok(ActiveAuth { token, user })
+    }
+}
+
+fn backup_before_delete(
+    state: &AppState,
+    tok: &str,
+    relative_path: &str,
+    username: &str,
+) -> Option<UndoAction> {
+    let meta = match state.supabase {
+        Some(ref sb) => sb.get_metadata(tok, relative_path).ok()?,
+        None => get_metadata(&state.data_dir, relative_path).ok()?,
+    };
+
+    // Skip local undo backup for very large items (>100 MB) to keep deletes snappy
+    if meta.size_bytes > 100 * 1024 * 1024 {
+        return None;
+    }
+
+    if meta.item_type == "file" {
+        let dir = state.undo.alloc_backup_dir("file").ok()?;
+        let dst = dir.join(&meta.name);
+        let ok = match state.supabase {
+            Some(ref sb) => sb
+                .download_file_to(tok, relative_path, &dst, username, &ProgressTracker::new())
+                .is_ok(),
+            None => download_file_to(&state.data_dir, relative_path, &dst).is_ok(),
+        };
+        if ok {
+            return Some(UndoAction::DeletedFile {
+                folder: meta.parent_folder,
+                name: meta.name,
+                backup_path: dst,
+            });
+        }
+    } else {
+        let dir = state.undo.alloc_backup_dir("folder").ok()?;
+        let ok = match state.supabase {
+            Some(ref sb) => sb
+                .download_folder_copy(tok, relative_path, &dir, username, &ProgressTracker::new())
+                .is_ok(),
+            None => download_folder_copy(&state.data_dir, relative_path, &dir).is_ok(),
+        };
+        if ok {
+            return Some(UndoAction::DeletedFolder {
+                name: meta.name.clone(),
+                backup_dir: dir.join(&meta.name),
+            });
+        }
+    }
+    None
+}
+
+fn execute_inverse_action(
+    state: &AppState,
+    tok: &str,
+    user: &PublicUser,
+    action: UndoAction,
+    is_redo: bool,
+) -> Result<(String, Option<UndoAction>), String> {
+    let verb = if is_redo { "Redo" } else { "Undo" };
+    match action {
+        UndoAction::CreatedFolder { name } => {
+            let backup = backup_before_delete(state, tok, &name, &user.username);
+            match state.supabase {
+                Some(ref sb) => {
+                    sb.delete_item(tok, &name, &user.username, &state.progress)?;
+                }
+                None => {
+                    let res = delete_item(&state.data_dir, &name)?;
+                    state
+                        .metadata
+                        .record_deleted(&res.relative_path, &res.item_type, &res.name, &user.username);
+                }
+            }
+            let inverse = backup.or(Some(UndoAction::DeletedFolder {
+                name: name.clone(),
+                backup_dir: PathBuf::new(),
+            }));
+            Ok((format!("{verb}: Removed folder '{name}'."), inverse))
+        }
+        UndoAction::UploadedFolder { name } => {
+            let backup = backup_before_delete(state, tok, &name, &user.username);
+            match state.supabase {
+                Some(ref sb) => {
+                    sb.delete_item(tok, &name, &user.username, &state.progress)?;
+                }
+                None => {
+                    let res = delete_item(&state.data_dir, &name)?;
+                    state
+                        .metadata
+                        .record_deleted(&res.relative_path, &res.item_type, &res.name, &user.username);
+                }
+            }
+            Ok((format!("{verb}: Removed uploaded folder '{name}'."), backup))
+        }
+        UndoAction::UploadedFiles { folder, names } => {
+            let mut last_backup = None;
+            let mut removed = 0usize;
+            for name in &names {
+                let rel = format!("{folder}/{name}");
+                if last_backup.is_none() && names.len() == 1 {
+                    last_backup = backup_before_delete(state, tok, &rel, &user.username);
+                }
+                let del = match state.supabase {
+                    Some(ref sb) => sb.delete_item(tok, &rel, &user.username, &state.progress),
+                    None => delete_item(&state.data_dir, &rel).map(|res| {
+                        state.metadata.record_deleted(
+                            &res.relative_path,
+                            &res.item_type,
+                            &res.name,
+                            &user.username,
+                        );
+                        res
+                    }),
+                };
+                if del.is_ok() {
+                    removed += 1;
+                }
+            }
+            Ok((
+                format!("{verb}: Removed {removed} uploaded file(s) from '{folder}'."),
+                last_backup,
+            ))
+        }
+        UndoAction::DeletedFile {
+            folder,
+            name,
+            backup_path,
+        } => {
+            if !backup_path.exists() {
+                return Err(format!("Cannot restore '{name}': backup is no longer available."));
+            }
+            match state.supabase {
+                Some(ref sb) => {
+                    sb.upload_files_to_folder(
+                        tok,
+                        &folder,
+                        &[backup_path.clone()],
+                        &user.username,
+                        &state.progress,
+                    )?;
+                }
+                None => {
+                    let res =
+                        upload_files_to_folder(&state.data_dir, &folder, &[backup_path.clone()])?;
+                    state
+                        .metadata
+                        .record_files_uploaded(&res.folder_name, &res.uploaded, &user.username);
+                }
+            }
+            Ok((
+                format!("{verb}: Restored file '{name}' into '{folder}'."),
+                Some(UndoAction::UploadedFiles {
+                    folder,
+                    names: vec![name],
+                }),
+            ))
+        }
+        UndoAction::DeletedFolder { name, backup_dir } => {
+            if backup_dir.as_os_str().is_empty() || !backup_dir.exists() {
+                // Empty folder recreation
+                match state.supabase {
+                    Some(ref sb) => {
+                        sb.create_folder(tok, &name, &user.username)?;
+                    }
+                    None => {
+                        let f = create_folder(&state.data_dir, &name)?;
+                        state
+                            .metadata
+                            .record_folder_created(&f.relative_path, &user.username);
+                    }
+                }
+                return Ok((
+                    format!("{verb}: Restored folder '{name}'."),
+                    Some(UndoAction::CreatedFolder { name }),
+                ));
+            }
+            match state.supabase {
+                Some(ref sb) => {
+                    sb.apply_folder_upload(
+                        tok,
+                        &backup_dir,
+                        "create",
+                        &user.username,
+                        &state.progress,
+                    )?;
+                }
+                None => {
+                    let res = apply_folder_upload(&state.data_dir, &backup_dir, "create")?;
+                    state.metadata.record_folder_uploaded(
+                        &res.folder_name,
+                        &res.copied_relative_paths,
+                        &user.username,
+                        &res.mode,
+                    );
+                }
+            }
+            Ok((
+                format!("{verb}: Restored folder '{name}'."),
+                Some(UndoAction::UploadedFolder { name }),
+            ))
+        }
+    }
+}
+
+fn handle_request(state: &AppState, mut req: Request) {
+    let method = req.method().clone();
+    let (path, params) = parse_query_params(req.url());
+
+    // Serve UI
+    if method == Method::Get && (path == "/" || path == "/index.html") {
+        let _ = req.respond(html_response(INDEX_HTML));
+        return;
+    }
+
+    // Public app mode/config info
+    if method == Method::Get && path == "/api/config" {
+        let resp = match state.supabase {
+            Some(ref sb) => json_response(
+                200,
+                &json!({
+                    "mode": "supabase",
+                    "label": "Supabase Cloud",
+                    "bucket": sb.config.bucket,
+                    "min_password_length": 6
+                }),
+            ),
+            None => json_response(
+                200,
+                &json!({
+                    "mode": "local",
+                    "label": "Local Mode",
+                    "bucket": "",
+                    "min_password_length": 4
+                }),
+            ),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    // Live operation progress polling endpoint
+    if method == Method::Get && path == "/api/progress" {
+        let snap = state.progress.snapshot();
+        let _ = req.respond(json_response(200, &snap));
+        return;
+    }
+
+    // Public auth endpoints
+    if method == Method::Post && path == "/api/auth/signup" {
+        let resp = match read_json_body::<SignUpReq>(&mut req) {
+            Ok(body) => {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.sign_up(&body.username, &body.email, &body.password),
+                    None => state
+                        .auth
+                        .sign_up(&body.username, &body.email, &body.password),
+                };
+                match res {
+                    Ok(auth_resp) => json_response(200, &auth_resp),
+                    Err(e) => err_response(400, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    if method == Method::Post && path == "/api/auth/signin" {
+        let resp = match read_json_body::<SignInReq>(&mut req) {
+            Ok(body) => {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.sign_in(&body.identifier, &body.password),
+                    None => state.auth.sign_in(&body.identifier, &body.password),
+                };
+                match res {
+                    Ok(auth_resp) => json_response(200, &auth_resp),
+                    Err(e) => err_response(401, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    if method == Method::Post && path == "/api/auth/signout" {
+        if let Some(token) = get_auth_token(&req) {
+            if let Some(ref sb) = state.supabase {
+                sb.sign_out(&token);
+            } else {
+                state.auth.sign_out(&token);
+            }
+        }
+        let _ = req.respond(json_response(200, &json!({ "ok": true })));
+        return;
+    }
+
+    // Protected endpoints
+    let active = match require_auth(state, &req) {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = req.respond(err_response(401, msg));
+            return;
+        }
+    };
+    let user = active.user;
+    let tok = active.token;
+
+    let resp = match (method, path.as_str()) {
+        (Method::Get, "/api/auth/me") => json_response(
+            200,
+            &json!({
+                "user": user,
+                "mode": if state.supabase.is_some() { "supabase" } else { "local" },
+                "data_dir": state.data_dir.to_string_lossy()
+            }),
+        ),
+
+        (Method::Get, "/api/folders") => {
+            let res = match state.supabase {
+                Some(ref sb) => sb.list_root_folders(&tok),
+                None => list_root_folders(&state.data_dir).map(|mut folders| {
+                    enrich_folders_with_audit(&mut folders, &state.metadata);
+                    folders
+                }),
+            };
+            match res {
+                Ok(folders) => json_response(200, &json!({ "folders": folders })),
+                Err(e) => err_response(500, e),
+            }
+        }
+
+        (Method::Post, "/api/folders") => match read_json_body::<CreateFolderReq>(&mut req) {
+            Ok(body) => {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.create_folder(&tok, &body.name, &user.username),
+                    None => create_folder(&state.data_dir, &body.name).map(|mut folder| {
+                        state
+                            .metadata
+                            .record_folder_created(&folder.relative_path, &user.username);
+                        let mut list = vec![folder];
+                        enrich_folders_with_audit(&mut list, &state.metadata);
+                        folder = list.remove(0);
+                        folder
+                    }),
+                };
+                match res {
+                    Ok(folder) => {
+                        state.undo.push_undo(
+                            &user.id,
+                            UndoAction::CreatedFolder {
+                                name: folder.name.clone(),
+                            },
+                        );
+                        json_response(201, &json!({ "folder": folder }))
+                    }
+                    Err(e) => err_response(400, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Get, "/api/folder-files") => {
+            let folder_rel = params.get("path").cloned().unwrap_or_default();
+            let res = match state.supabase {
+                Some(ref sb) => sb.list_folder_files(&tok, &folder_rel),
+                None => list_folder_files(&state.data_dir, &folder_rel).map(|mut files| {
+                    enrich_files_with_audit(&mut files, &state.metadata);
+                    files
+                }),
+            };
+            match res {
+                Ok(files) => json_response(200, &json!({ "folder": folder_rel, "files": files })),
+                Err(e) => err_response(404, e),
+            }
+        }
+
+        (Method::Get, "/api/metadata") => {
+            let rel = params.get("path").cloned().unwrap_or_default();
+            let res = match state.supabase {
+                Some(ref sb) => sb.get_metadata(&tok, &rel),
+                None => get_metadata(&state.data_dir, &rel).map(|mut meta| {
+                    enrich_metadata_with_audit(&mut meta, &state.metadata);
+                    meta
+                }),
+            };
+            match res {
+                Ok(meta) => json_response(200, &meta),
+                Err(e) => err_response(404, e),
+            }
+        }
+
+        (Method::Get, "/api/search/suggest") => {
+            let q = params.get("q").cloned().unwrap_or_default();
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10)
+                .clamp(1, 30);
+            let res = match state.supabase {
+                Some(ref sb) => sb.suggest_items(&tok, &q, limit),
+                None => Ok(suggest_items(&state.data_dir, &q, limit)),
+            };
+            match res {
+                Ok(suggestions) => json_response(200, &json!({ "suggestions": suggestions })),
+                Err(e) => err_response(500, e),
+            }
+        }
+
+        (Method::Get, "/api/search/recent") => {
+            let res = match state.supabase {
+                Some(ref sb) => sb.get_recent_searches(&tok, &user.id, 10),
+                None => Ok(state.history.get_recent(&user.id, 10)),
+            };
+            match res {
+                Ok(recent) => json_response(200, &json!({ "recent": recent })),
+                Err(e) => err_response(500, e),
+            }
+        }
+
+        (Method::Post, "/api/search/recent") => match read_json_body::<RecordRecentReq>(&mut req) {
+            Ok(body) => {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.record_recent_search(
+                        &tok,
+                        &user.id,
+                        &body.query,
+                        body.item_type,
+                        body.relative_path,
+                    ),
+                    None => state.history.record(
+                        &user.id,
+                        &body.query,
+                        body.item_type,
+                        body.relative_path,
+                    ),
+                };
+                match res {
+                    Ok(recent) => json_response(200, &json!({ "recent": recent })),
+                    Err(e) => err_response(500, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Delete, "/api/search/recent") => {
+            if let Some(q) = params.get("q") {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.remove_recent_search(&tok, &user.id, q),
+                    None => state.history.remove(&user.id, q),
+                };
+                match res {
+                    Ok(recent) => json_response(200, &json!({ "recent": recent })),
+                    Err(e) => err_response(500, e),
+                }
+            } else {
+                let res = match state.supabase {
+                    Some(ref sb) => sb.clear_recent_searches(&tok, &user.id),
+                    None => state.history.clear(&user.id),
+                };
+                match res {
+                    Ok(()) => json_response(200, &json!({ "recent": Value::Array(vec![]) })),
+                    Err(e) => err_response(500, e),
+                }
+            }
+        }
+
+        (Method::Post, "/api/upload/folder/pick-and-inspect") => {
+            let picked = rfd::FileDialog::new()
+                .set_title("Select Folder to Upload")
+                .pick_folder();
+            match picked {
+                None => json_response(200, &json!({ "cancelled": true })),
+                Some(folder_path) => {
+                    let fname = folder_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "folder".into());
+                    let _pg = ProgressGuard::start(
+                        &state.progress,
+                        "inspect",
+                        format!("Checking folder '{}'...", fname),
+                        0,
+                    );
+                    let res = match state.supabase {
+                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path),
+                        None => inspect_folder_upload(&state.data_dir, &folder_path),
+                    };
+                    match res {
+                        Ok(inspection) => json_response(
+                            200,
+                            &json!({ "cancelled": false, "inspection": inspection }),
+                        ),
+                        Err(e) => err_response(400, e),
+                    }
+                }
+            }
+        }
+
+        (Method::Post, "/api/upload/folder/inspect-path") => {
+            match read_json_body::<InspectFolderPathReq>(&mut req) {
+                Ok(body) => {
+                    let folder_path = PathBuf::from(&body.source_path);
+                    let fname = folder_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "folder".into());
+                    let _pg = ProgressGuard::start(
+                        &state.progress,
+                        "inspect",
+                        format!("Checking folder '{}'...", fname),
+                        0,
+                    );
+                    let res = match state.supabase {
+                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path),
+                        None => inspect_folder_upload(&state.data_dir, &folder_path),
+                    };
+                    match res {
+                        Ok(inspection) => json_response(200, &json!({ "inspection": inspection })),
+                        Err(e) => err_response(400, e),
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/upload/folder/apply") => {
+            match read_json_body::<ApplyFolderUploadReq>(&mut req) {
+                Ok(body) => {
+                    let src = PathBuf::from(&body.source_path);
+                    let res = match state.supabase {
+                        Some(ref sb) => sb.apply_folder_upload(
+                            &tok,
+                            &src,
+                            &body.mode,
+                            &user.username,
+                            &state.progress,
+                        ),
+                        None => {
+                            let fname = src
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "folder".into());
+                            let _pg = ProgressGuard::start(
+                                &state.progress,
+                                "upload",
+                                format!("Uploading folder '{}'...", fname),
+                                0,
+                            );
+                            apply_folder_upload(&state.data_dir, &src, &body.mode).map(|result| {
+                                state.metadata.record_folder_uploaded(
+                                    &result.folder_name,
+                                    &result.copied_relative_paths,
+                                    &user.username,
+                                    &result.mode,
+                                );
+                                result
+                            })
+                        }
+                    };
+                    match res {
+                        Ok(result) => {
+                            if result.mode == "create" {
+                                state.undo.push_undo(
+                                    &user.id,
+                                    UndoAction::UploadedFolder {
+                                        name: result.folder_name.clone(),
+                                    },
+                                );
+                            }
+                            json_response(200, &result)
+                        }
+                        Err(e) => err_response(400, e),
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/upload/files/pick-and-upload") => {
+            match read_json_body::<PickFilesUploadReq>(&mut req) {
+                Ok(body) => {
+                    if body.folder_path.trim().is_empty() {
+                        err_response(400, "Please open a folder first before uploading files.")
+                    } else {
+                        let picked = rfd::FileDialog::new()
+                            .set_title(format!("Upload File(s) to {}", body.folder_path))
+                            .pick_files();
+                        match picked {
+                            None => json_response(200, &json!({ "cancelled": true })),
+                            Some(files) => {
+                                let res = match state.supabase {
+                                    Some(ref sb) => sb.upload_files_to_folder(
+                                        &tok,
+                                        &body.folder_path,
+                                        &files,
+                                        &user.username,
+                                        &state.progress,
+                                    ),
+                                    None => {
+                                        let _pg = ProgressGuard::start(
+                                            &state.progress,
+                                            "upload",
+                                            format!(
+                                                "Uploading {} file(s) to '{}'",
+                                                files.len(),
+                                                body.folder_path
+                                            ),
+                                            0,
+                                        );
+                                        upload_files_to_folder(
+                                            &state.data_dir,
+                                            &body.folder_path,
+                                            &files,
+                                        )
+                                        .map(|result| {
+                                            state.metadata.record_files_uploaded(
+                                                &result.folder_name,
+                                                &result.uploaded,
+                                                &user.username,
+                                            );
+                                            result
+                                        })
+                                    }
+                                };
+                                match res {
+                                    Ok(result) => {
+                                        if !result.uploaded.is_empty() {
+                                            state.undo.push_undo(
+                                                &user.id,
+                                                UndoAction::UploadedFiles {
+                                                    folder: result.folder_name.clone(),
+                                                    names: result.uploaded.clone(),
+                                                },
+                                            );
+                                        }
+                                        json_response(
+                                            200,
+                                            &json!({ "cancelled": false, "result": result }),
+                                        )
+                                    }
+                                    Err(e) => err_response(400, e),
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/upload/files/upload-paths") => {
+            match read_json_body::<UploadFilePathsReq>(&mut req) {
+                Ok(body) => {
+                    if body.folder_path.trim().is_empty() {
+                        err_response(400, "Please open a folder first before uploading files.")
+                    } else {
+                        let paths: Vec<PathBuf> =
+                            body.source_paths.into_iter().map(PathBuf::from).collect();
+                        let res = match state.supabase {
+                            Some(ref sb) => sb.upload_files_to_folder(
+                                &tok,
+                                &body.folder_path,
+                                &paths,
+                                &user.username,
+                                &state.progress,
+                            ),
+                            None => {
+                                let _pg = ProgressGuard::start(
+                                    &state.progress,
+                                    "upload",
+                                    format!(
+                                        "Uploading {} file(s) to '{}'",
+                                        paths.len(),
+                                        body.folder_path
+                                    ),
+                                    0,
+                                );
+                                upload_files_to_folder(&state.data_dir, &body.folder_path, &paths)
+                                    .map(|result| {
+                                        state.metadata.record_files_uploaded(
+                                            &result.folder_name,
+                                            &result.uploaded,
+                                            &user.username,
+                                        );
+                                        result
+                                    })
+                            }
+                        };
+                        match res {
+                            Ok(result) => {
+                                if !result.uploaded.is_empty() {
+                                    state.undo.push_undo(
+                                        &user.id,
+                                        UndoAction::UploadedFiles {
+                                            folder: result.folder_name.clone(),
+                                            names: result.uploaded.clone(),
+                                        },
+                                    );
+                                }
+                                json_response(200, &json!({ "result": result }))
+                            }
+                            Err(e) => err_response(400, e),
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/download") => match read_json_body::<DownloadReq>(&mut req) {
+            Ok(body) => {
+                let meta_res = match state.supabase {
+                    Some(ref sb) => sb.get_metadata(&tok, &body.path),
+                    None => get_metadata(&state.data_dir, &body.path),
+                };
+                match meta_res {
+                    Ok(meta) => {
+                        if meta.item_type == "file" {
+                            let dest = rfd::FileDialog::new()
+                                .set_title("Save File As")
+                                .set_file_name(&meta.name)
+                                .save_file();
+                            match dest {
+                                None => json_response(200, &json!({ "cancelled": true })),
+                                Some(dest_path) => {
+                                    let save_res = match state.supabase {
+                                        Some(ref sb) => sb.download_file_to(
+                                            &tok,
+                                            &body.path,
+                                            &dest_path,
+                                            &user.username,
+                                            &state.progress,
+                                        ),
+                                        None => {
+                                            let _pg = ProgressGuard::start(
+                                                &state.progress,
+                                                "download",
+                                                format!("Downloading '{}'", meta.name),
+                                                0,
+                                            );
+                                            download_file_to(
+                                                &state.data_dir,
+                                                &body.path,
+                                                &dest_path,
+                                            )
+                                            .map(|saved| {
+                                                state.metadata.record_downloaded(
+                                                    &meta.relative_path,
+                                                    &user.username,
+                                                    "file",
+                                                );
+                                                saved
+                                            })
+                                        }
+                                    };
+                                    match save_res {
+                                        Ok(saved) => json_response(
+                                            200,
+                                            &json!({
+                                                "cancelled": false,
+                                                "saved_path": saved,
+                                                "message": format!("Downloaded '{}' successfully.", meta.name)
+                                            }),
+                                        ),
+                                        Err(e) => err_response(500, e),
+                                    }
+                                }
+                            }
+                        } else {
+                            let fmt = body.format.as_deref().unwrap_or("zip");
+                            if fmt == "folder" {
+                                let dest = rfd::FileDialog::new()
+                                    .set_title("Choose Destination Folder")
+                                    .pick_folder();
+                                match dest {
+                                    None => json_response(200, &json!({ "cancelled": true })),
+                                    Some(dest_dir) => {
+                                        let save_res = match state.supabase {
+                                            Some(ref sb) => sb.download_folder_copy(
+                                                &tok,
+                                                &body.path,
+                                                &dest_dir,
+                                                &user.username,
+                                                &state.progress,
+                                            ),
+                                            None => {
+                                                let _pg = ProgressGuard::start(
+                                                    &state.progress,
+                                                    "download",
+                                                    format!("Saving folder '{}'", meta.name),
+                                                    0,
+                                                );
+                                                download_folder_copy(
+                                                    &state.data_dir,
+                                                    &body.path,
+                                                    &dest_dir,
+                                                )
+                                                .map(|saved| {
+                                                    state.metadata.record_downloaded(
+                                                        &meta.relative_path,
+                                                        &user.username,
+                                                        "folder",
+                                                    );
+                                                    saved
+                                                })
+                                            }
+                                        };
+                                        match save_res {
+                                            Ok(saved) => json_response(
+                                                200,
+                                                &json!({
+                                                    "cancelled": false,
+                                                    "saved_path": saved,
+                                                    "message": format!("Saved folder '{}' successfully.", meta.name)
+                                                }),
+                                            ),
+                                            Err(e) => err_response(500, e),
+                                        }
+                                    }
+                                }
+                            } else {
+                                let zip_name = format!("{}.zip", meta.name);
+                                let dest = rfd::FileDialog::new()
+                                    .set_title("Save Folder as ZIP")
+                                    .set_file_name(&zip_name)
+                                    .add_filter("ZIP Archive", &["zip"])
+                                    .save_file();
+                                match dest {
+                                    None => json_response(200, &json!({ "cancelled": true })),
+                                    Some(dest_zip) => {
+                                        let save_res = match state.supabase {
+                                            Some(ref sb) => sb.download_folder_as_zip(
+                                                &tok,
+                                                &body.path,
+                                                &dest_zip,
+                                                &user.username,
+                                                &state.progress,
+                                            ),
+                                            None => {
+                                                let _pg = ProgressGuard::start(
+                                                    &state.progress,
+                                                    "download",
+                                                    format!("Downloading '{}.zip'", meta.name),
+                                                    0,
+                                                );
+                                                download_folder_as_zip(
+                                                    &state.data_dir,
+                                                    &body.path,
+                                                    &dest_zip,
+                                                )
+                                                .map(|saved| {
+                                                    state.metadata.record_downloaded(
+                                                        &meta.relative_path,
+                                                        &user.username,
+                                                        "zip",
+                                                    );
+                                                    saved
+                                                })
+                                            }
+                                        };
+                                        match save_res {
+                                            Ok(saved) => json_response(
+                                                200,
+                                                &json!({
+                                                    "cancelled": false,
+                                                    "saved_path": saved,
+                                                    "message": format!("Downloaded '{}.zip' successfully.", meta.name)
+                                                }),
+                                            ),
+                                            Err(e) => err_response(500, e),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => err_response(404, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Post, "/api/reveal") => match read_json_body::<RevealReq>(&mut req) {
+            Ok(body) => {
+                let target = PathBuf::from(&body.path);
+                if target.exists() {
+                    let arg = format!("/select,{}", target.display());
+                    let _ = Command::new("explorer.exe").arg(arg).spawn();
+                    json_response(200, &json!({ "ok": true }))
+                } else {
+                    err_response(404, "Path does not exist.")
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Post, "/api/delete") => match read_json_body::<DeleteReq>(&mut req) {
+            Ok(body) => {
+                let backup = backup_before_delete(state, &tok, &body.path, &user.username);
+                let res = match state.supabase {
+                    Some(ref sb) => {
+                        sb.delete_item(&tok, &body.path, &user.username, &state.progress)
+                    }
+                    None => {
+                        let _pg = ProgressGuard::start(
+                            &state.progress,
+                            "delete",
+                            format!("Deleting '{}'", body.path),
+                            0,
+                        );
+                        delete_item(&state.data_dir, &body.path).map(|result| {
+                            state.metadata.record_deleted(
+                                &result.relative_path,
+                                &result.item_type,
+                                &result.name,
+                                &user.username,
+                            );
+                            result
+                        })
+                    }
+                };
+                match res {
+                    Ok(result) => {
+                        if let Some(act) = backup {
+                            state.undo.push_undo(&user.id, act);
+                        }
+                        json_response(200, &result)
+                    }
+                    Err(e) => err_response(400, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Get, "/api/clipboard/paths") => {
+            let items = read_clipboard_paths();
+            json_response(200, &json!({ "items": items }))
+        }
+
+        (Method::Post, "/api/undo") => match state.undo.pop_undo(&user.id) {
+            None => err_response(400, "Nothing to undo."),
+            Some(action) => match execute_inverse_action(state, &tok, &user, action, false) {
+                Ok((msg, redo_opt)) => {
+                    if let Some(redo_act) = redo_opt {
+                        state.undo.push_redo(&user.id, redo_act);
+                    }
+                    json_response(200, &json!({ "message": msg }))
+                }
+                Err(e) => err_response(400, e),
+            },
+        },
+
+        (Method::Post, "/api/redo") => match state.undo.pop_redo(&user.id) {
+            None => err_response(400, "Nothing to redo."),
+            Some(action) => match execute_inverse_action(state, &tok, &user, action, true) {
+                Ok((msg, undo_opt)) => {
+                    if let Some(undo_act) = undo_opt {
+                        state.undo.push_undo_without_clearing_redo(&user.id, undo_act);
+                    }
+                    json_response(200, &json!({ "message": msg }))
+                }
+                Err(e) => err_response(400, e),
+            },
+        },
+
+        _ => err_response(404, "Not found."),
+    };
+
+    let _ = req.respond(resp);
+}
+
+pub fn start_local_server(state: Arc<AppState>) -> Result<u16, String> {
+    let server = Server::http("127.0.0.1:0")
+        .map_err(|e| format!("Failed to start local server: {e}"))?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .ok_or_else(|| "Could not determine server port".to_string())?;
+
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let st = Arc::clone(&state);
+            std::thread::spawn(move || {
+                handle_request(&st, req);
+            });
+        }
+    });
+
+    Ok(port)
+}

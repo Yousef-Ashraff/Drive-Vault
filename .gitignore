@@ -1,0 +1,28 @@
+# Secrets & local configuration (NEVER commit .env)
+.env
+
+# Python virtual environment & caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Rust build artifacts & compiled Windows binaries (publish via GitHub Releases)
+desktop/target/
+*.exe
+*.dll
+*.pdb
+
+# Local runtime data & user storage
+app_data/
+data/
+*.WebView2/
+الخدمة الشاملة/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
