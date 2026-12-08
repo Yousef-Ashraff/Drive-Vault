@@ -45,6 +45,20 @@ A Google Drive-style Windows desktop application built with **Rust** (`tao` + `w
 └── .env.example           # Environment variable template
 ```
 
+## Quick Start (One-Click Launcher)
+
+After cloning the repo, double-click **`run_app.bat`** (or run from Command Prompt):
+
+```bat
+run_app.bat           REM Build automatically (first run) & launch Drive Vault
+run_app.bat rebuild   REM Rebuild release .exe after editing code & launch
+run_app.bat build     REM Build release .exe without launching
+run_app.bat dev       REM Run directly in fast debug mode (cargo run)
+run_app.bat test      REM Run all Rust (and Python) unit tests
+```
+
+> On first run, `run_app.bat` automatically creates `.env` from `.env.example` (starting in **Local Mode**). To use **Supabase Cloud**, paste your `SUPABASE_URL` and `SUPABASE_ANON_KEY` into `.env`.
+
 ## Developer Setup (Windows)
 
 ### 1. Prerequisites

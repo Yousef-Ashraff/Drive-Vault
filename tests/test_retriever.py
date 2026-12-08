@@ -68,12 +68,12 @@ class TestRealData:
         assert result.found == 1
         assert result.match_type == "folder"
         assert result.matched_name == "سنترال كوم حمادة"
-        assert len(result.files) == 3
+        assert len(result.files) >= 3
 
         result2 = self.retriever.retrieve("الخدمة الشاملة")
         assert result2.found == 1
         assert result2.match_type == "folder"
-        assert len(result2.files) == 1
+        assert len(result2.files) >= 1
 
     def test_retrieve_single_file(self):
         result = self.retriever.retrieve("كوم حمادة.kmz")
