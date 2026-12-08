@@ -137,6 +137,58 @@
     padding: 10px 12px;
     font-size: 13px;
     margin-bottom: 14px;
+    line-height: 1.45;
+  }
+  .auth-success {
+    background: var(--success-bg);
+    color: var(--success);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13px;
+    margin-bottom: 14px;
+    line-height: 1.45;
+  }
+  .pw-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .pw-wrap input { padding-right: 58px; }
+  .pw-toggle {
+    position: absolute;
+    right: 8px;
+    border: none;
+    background: transparent;
+    color: var(--primary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 6px;
+  }
+  .pw-toggle:hover { background: var(--surface-active); }
+  .field-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+  .field-hint.ok { color: var(--success); font-weight: 600; }
+  .field-hint.err { color: var(--danger); font-weight: 600; }
+  .form-group input.input-invalid {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 3px rgba(217, 48, 37, 0.12);
+  }
+  .pw-strength-bar {
+    height: 4px;
+    border-radius: 99px;
+    background: #e5e7eb;
+    margin-top: 6px;
+    overflow: hidden;
+  }
+  .pw-strength-fill {
+    height: 100%;
+    width: 0%;
+    transition: width 0.2s, background 0.2s;
   }
 
   .btn {
@@ -1082,39 +1134,54 @@
     </div>
 
     <div id="auth-error" class="auth-error hidden"></div>
+    <div id="auth-success" class="auth-success hidden"></div>
 
     <!-- Sign In Form -->
-    <form id="signin-form">
+    <form id="signin-form" novalidate>
       <div class="form-group">
         <label for="si-identifier">Username or Email</label>
         <input id="si-identifier" type="text" placeholder="Enter username or email" required autocomplete="username" />
       </div>
       <div class="form-group">
         <label for="si-password">Password</label>
-        <input id="si-password" type="password" placeholder="Enter password" required autocomplete="current-password" />
+        <div class="pw-wrap">
+          <input id="si-password" type="password" placeholder="Enter password" required autocomplete="current-password" />
+          <button class="pw-toggle" type="button" data-target="si-password">Show</button>
+        </div>
       </div>
-      <button class="btn btn-primary btn-block" type="submit">Sign In</button>
+      <button id="si-submit" class="btn btn-primary btn-block" type="submit">Sign In</button>
     </form>
 
     <!-- Sign Up Form -->
-    <form id="signup-form" class="hidden">
+    <form id="signup-form" class="hidden" novalidate>
       <div class="form-group">
         <label for="su-username">Username</label>
-        <input id="su-username" type="text" placeholder="e.g. yousef" required />
+        <input id="su-username" type="text" placeholder="e.g. yousef_ashraf" required autocomplete="username" />
+        <div id="su-username-hint" class="field-hint">3–30 characters, no spaces (letters, numbers, _, -, .)</div>
       </div>
       <div class="form-group">
         <label for="su-email">Email</label>
-        <input id="su-email" type="email" placeholder="e.g. yousef@example.com" required />
+        <input id="su-email" type="email" placeholder="e.g. yousef@example.com" required autocomplete="email" />
+        <div id="su-email-hint" class="field-hint"></div>
       </div>
       <div class="form-group">
         <label for="su-password">Password</label>
-        <input id="su-password" type="password" placeholder="Minimum 4 characters" required />
+        <div class="pw-wrap">
+          <input id="su-password" type="password" placeholder="Minimum 6 characters" required autocomplete="new-password" />
+          <button class="pw-toggle" type="button" data-target="su-password">Show</button>
+        </div>
+        <div class="pw-strength-bar"><div id="su-pw-fill" class="pw-strength-fill"></div></div>
+        <div id="su-pw-hint" class="field-hint">Minimum 6 characters</div>
       </div>
       <div class="form-group">
         <label for="su-confirm">Confirm Password</label>
-        <input id="su-confirm" type="password" placeholder="Re-enter password" required />
+        <div class="pw-wrap">
+          <input id="su-confirm" type="password" placeholder="Re-enter password" required autocomplete="new-password" />
+          <button class="pw-toggle" type="button" data-target="su-confirm">Show</button>
+        </div>
+        <div id="su-confirm-hint" class="field-hint"></div>
       </div>
-      <button class="btn btn-primary btn-block" type="submit">Create Account</button>
+      <button id="su-submit" class="btn btn-primary btn-block" type="submit">Create Account</button>
     </form>
   </div>
 </div>
@@ -1444,17 +1511,122 @@
 
   // ---------- Auth ----------
   function showAuthError(msg) {
-    const el = $("auth-error");
-    if (!msg) { el.classList.add("hidden"); return; }
-    el.textContent = msg;
-    el.classList.remove("hidden");
+    const errEl = $("auth-error");
+    const okEl = $("auth-success");
+    okEl.classList.add("hidden");
+    if (!msg) { errEl.classList.add("hidden"); return; }
+    errEl.textContent = msg;
+    errEl.classList.remove("hidden");
   }
+
+  function showAuthSuccess(msg) {
+    const errEl = $("auth-error");
+    const okEl = $("auth-success");
+    errEl.classList.add("hidden");
+    if (!msg) { okEl.classList.add("hidden"); return; }
+    okEl.textContent = msg;
+    okEl.classList.remove("hidden");
+  }
+
+  function clearInvalidFields() {
+    document
+      .querySelectorAll("#signin-form input, #signup-form input")
+      .forEach((inp) => inp.classList.remove("input-invalid"));
+  }
+
+  function markFieldInvalid(id) {
+    const el = $(id);
+    if (el) {
+      el.classList.add("input-invalid");
+      el.focus();
+    }
+  }
+
+  document.querySelectorAll(".pw-toggle").forEach((btn) => {
+    btn.onclick = () => {
+      const inp = $(btn.dataset.target);
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.textContent = show ? "Hide" : "Show";
+    };
+  });
+
+  function updatePasswordStrengthUI() {
+    const pw = $("su-password").value;
+    const fill = $("su-pw-fill");
+    const hint = $("su-pw-hint");
+    if (!pw) {
+      fill.style.width = "0%";
+      hint.className = "field-hint";
+      hint.textContent = "Minimum 6 characters";
+      return;
+    }
+    let score = 0;
+    if (pw.length >= 6) score += 1;
+    if (pw.length >= 10) score += 1;
+    if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
+    if (/\d/.test(pw)) score += 1;
+    if (/[^A-Za-z0-9]/.test(pw)) score += 1;
+
+    if (pw.length < 6) {
+      fill.style.width = "20%";
+      fill.style.background = "#d93025";
+      hint.className = "field-hint err";
+      hint.textContent = `Too short (${pw.length}/6 characters minimum)`;
+    } else if (score <= 2) {
+      fill.style.width = "45%";
+      fill.style.background = "#f59e0b";
+      hint.className = "field-hint";
+      hint.textContent = "Strength: Fair (add numbers or uppercase to make it stronger)";
+    } else if (score === 3) {
+      fill.style.width = "75%";
+      fill.style.background = "#1a73e8";
+      hint.className = "field-hint ok";
+      hint.textContent = "Strength: Good";
+    } else {
+      fill.style.width = "100%";
+      fill.style.background = "#188038";
+      hint.className = "field-hint ok";
+      hint.textContent = "Strength: Strong";
+    }
+  }
+
+  function updateConfirmMatchUI() {
+    const pw = $("su-password").value;
+    const cpw = $("su-confirm").value;
+    const hint = $("su-confirm-hint");
+    if (!cpw) {
+      hint.className = "field-hint";
+      hint.textContent = "";
+      $("su-confirm").classList.remove("input-invalid");
+      return;
+    }
+    if (pw === cpw) {
+      hint.className = "field-hint ok";
+      hint.textContent = "Passwords match";
+      $("su-confirm").classList.remove("input-invalid");
+    } else {
+      hint.className = "field-hint err";
+      hint.textContent = "Passwords do not match";
+    }
+  }
+
+  $("su-password").oninput = () => {
+    $("su-password").classList.remove("input-invalid");
+    updatePasswordStrengthUI();
+    updateConfirmMatchUI();
+  };
+  $("su-confirm").oninput = updateConfirmMatchUI;
+  $("su-username").oninput = () => $("su-username").classList.remove("input-invalid");
+  $("su-email").oninput = () => $("su-email").classList.remove("input-invalid");
 
   $("tab-signin").onclick = () => {
     $("tab-signin").classList.add("active");
     $("tab-signup").classList.remove("active");
     $("signin-form").classList.remove("hidden");
     $("signup-form").classList.add("hidden");
+    clearInvalidFields();
     showAuthError("");
   };
 
@@ -1463,48 +1635,123 @@
     $("tab-signin").classList.remove("active");
     $("signup-form").classList.remove("hidden");
     $("signin-form").classList.add("hidden");
+    clearInvalidFields();
     showAuthError("");
   };
 
   $("signin-form").onsubmit = async (e) => {
     e.preventDefault();
+    clearInvalidFields();
     showAuthError("");
+    const ident = $("si-identifier").value.trim();
+    const pw = $("si-password").value;
+    if (!ident) {
+      showAuthError("Please enter your username or email.");
+      markFieldInvalid("si-identifier");
+      return;
+    }
+    if (!pw) {
+      showAuthError("Please enter your password.");
+      markFieldInvalid("si-password");
+      return;
+    }
+    const btn = $("si-submit");
+    btn.disabled = true;
+    btn.textContent = "Signing in...";
     try {
       const data = await api("/api/auth/signin", {
         method: "POST",
-        body: JSON.stringify({
-          identifier: $("si-identifier").value,
-          password: $("si-password").value,
-        }),
+        body: JSON.stringify({ identifier: ident, password: pw }),
       });
       onAuthSuccess(data);
     } catch (err) {
       showAuthError(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Sign In";
     }
   };
 
   $("signup-form").onsubmit = async (e) => {
     e.preventDefault();
+    clearInvalidFields();
     showAuthError("");
+
+    const username = $("su-username").value.trim();
+    const email = $("su-email").value.trim();
     const pw = $("su-password").value;
     const cpw = $("su-confirm").value;
-    if (pw !== cpw) {
-      showAuthError("Passwords do not match.");
+
+    if (!username) {
+      showAuthError("Please enter a username.");
+      markFieldInvalid("su-username");
       return;
     }
+    if (username.length < 3 || username.length > 30) {
+      showAuthError("Username must be between 3 and 30 characters.");
+      markFieldInvalid("su-username");
+      return;
+    }
+    if (/\s/.test(username)) {
+      showAuthError("Username cannot contain spaces. Use letters, numbers, '_', '-', or '.'.");
+      markFieldInvalid("su-username");
+      return;
+    }
+    if (!/^[\p{L}\p{N}_.-]+$/u.test(username)) {
+      showAuthError("Username can only contain letters, numbers, '_', '-', and '.'.");
+      markFieldInvalid("su-username");
+      return;
+    }
+    if (!email) {
+      showAuthError("Please enter an email address.");
+      markFieldInvalid("su-email");
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(email)) {
+      showAuthError("Please enter a valid email address (e.g. name@example.com).");
+      markFieldInvalid("su-email");
+      return;
+    }
+    if (!pw || !pw.trim()) {
+      showAuthError("Please enter a password.");
+      markFieldInvalid("su-password");
+      return;
+    }
+    if (pw.length < 6) {
+      showAuthError("Password must be at least 6 characters long.");
+      markFieldInvalid("su-password");
+      return;
+    }
+    if (pw !== cpw) {
+      showAuthError("Passwords do not match. Please re-enter your password.");
+      markFieldInvalid("su-confirm");
+      return;
+    }
+
+    const btn = $("su-submit");
+    btn.disabled = true;
+    btn.textContent = "Creating account...";
     try {
       const data = await api("/api/auth/signup", {
         method: "POST",
-        body: JSON.stringify({
-          username: $("su-username").value,
-          email: $("su-email").value,
-          password: pw,
-        }),
+        body: JSON.stringify({ username, email, password: pw }),
       });
       onAuthSuccess(data);
       showToast(`Welcome, ${data.user.username}!`, "success");
     } catch (err) {
-      showAuthError(err.message);
+      const msg = err.message || "Sign up failed.";
+      const lower = msg.toLowerCase();
+      if (lower.startsWith("account created")) {
+        showAuthSuccess(msg);
+      } else {
+        showAuthError(msg);
+        if (lower.includes("username")) markFieldInvalid("su-username");
+        else if (lower.includes("email")) markFieldInvalid("su-email");
+        else if (lower.includes("password")) markFieldInvalid("su-password");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Create Account";
     }
   };
 

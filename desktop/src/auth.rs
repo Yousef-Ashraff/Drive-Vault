@@ -48,6 +48,66 @@ pub struct AuthManager {
     file_lock: Mutex<()>,
 }
 
+pub fn validate_signup_fields(
+    username: &str,
+    email: &str,
+    password: &str,
+) -> Result<(String, String), String> {
+    let clean_user = username.trim();
+    if clean_user.is_empty() {
+        return Err("Please enter a username.".into());
+    }
+    let u_len = clean_user.chars().count();
+    if !(3..=30).contains(&u_len) {
+        return Err("Username must be between 3 and 30 characters.".into());
+    }
+    if clean_user.chars().any(|c| c.is_whitespace()) {
+        return Err("Username cannot contain spaces. Use letters, numbers, '_', '-', or '.'.".into());
+    }
+    if !clean_user.chars().all(|c| {
+        let is_arabic = (0x0600..=0x06FF).contains(&(c as u32));
+        c.is_alphanumeric() || is_arabic || matches!(c, '_' | '-' | '.')
+    }) {
+        return Err("Username can only contain letters, numbers, '_', '-', and '.'.".into());
+    }
+
+    let clean_email = email.trim().to_lowercase();
+    if clean_email.is_empty() {
+        return Err("Please enter an email address.".into());
+    }
+    if clean_email.chars().any(|c| c.is_whitespace()) {
+        return Err("Email address cannot contain spaces.".into());
+    }
+    let parts: Vec<&str> = clean_email.split('@').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err("Please enter a valid email address (e.g. name@example.com).".into());
+    }
+    let domain = parts[1];
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return Err("Please enter a valid email address (e.g. name@example.com).".into());
+    }
+    let tld = domain.rsplit('.').next().unwrap_or("");
+    if !domain.contains('.') || tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err("Please enter a valid email address (e.g. name@example.com).".into());
+    }
+
+    if password.is_empty() {
+        return Err("Please enter a password.".into());
+    }
+    if password.trim().is_empty() {
+        return Err("Password cannot be only spaces.".into());
+    }
+    let p_len = password.chars().count();
+    if p_len < 6 {
+        return Err("Password must be at least 6 characters long.".into());
+    }
+    if p_len > 128 {
+        return Err("Password is too long (maximum 128 characters).".into());
+    }
+
+    Ok((clean_user.to_string(), clean_email))
+}
+
 impl AuthManager {
     pub fn new(app_data_dir: &Path) -> Self {
         let _ = fs::create_dir_all(app_data_dir);
@@ -100,37 +160,26 @@ impl AuthManager {
         email: &str,
         password: &str,
     ) -> Result<AuthResponse, String> {
-        let username = username.trim();
-        let email = email.trim().to_lowercase();
-
-        if username.chars().count() < 2 {
-            return Err("Username must be at least 2 characters.".into());
-        }
-        if !email.contains('@') || !email.contains('.') {
-            return Err("Please enter a valid email address.".into());
-        }
-        if password.chars().count() < 4 {
-            return Err("Password must be at least 4 characters.".into());
-        }
+        let (username, email) = validate_signup_fields(username, email, password)?;
 
         let _guard = self.file_lock.lock().unwrap();
         let mut users = self.load_users();
 
         if users
             .iter()
-            .any(|u| u.username.eq_ignore_ascii_case(username))
+            .any(|u| u.username.eq_ignore_ascii_case(&username))
         {
-            return Err("This username is already taken.".into());
+            return Err("This username already exists. Please choose another name.".into());
         }
         if users.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
-            return Err("An account with this email already exists.".into());
+            return Err("This email is already used. Please write another email.".into());
         }
 
         let salt = Self::generate_hex(16);
         let password_hash = Self::hash_password(&salt, password);
         let record = UserRecord {
             id: Self::generate_hex(12),
-            username: username.to_string(),
+            username,
             email,
             password_salt: salt,
             password_hash,
@@ -214,9 +263,17 @@ mod tests {
         assert_eq!(resp.user.username, "yousef");
         assert!(auth.get_session(&resp.token).is_some());
 
-        // Duplicate username / email rejected
-        assert!(auth.sign_up("Yousef", "other@example.com", "secret123").is_err());
-        assert!(auth.sign_up("other", "yousef@example.com", "secret123").is_err());
+        // Duplicate username / email rejected with clear messages
+        let dup_u = auth.sign_up("Yousef", "other@example.com", "secret123").unwrap_err();
+        assert!(dup_u.contains("username already exists"));
+        let dup_e = auth.sign_up("other_user", "yousef@example.com", "secret123").unwrap_err();
+        assert!(dup_e.contains("email is already used"));
+
+        // Invalid fields rejected
+        assert!(auth.sign_up("ab", "a@b.com", "secret123").is_err());
+        assert!(auth.sign_up("bad name", "a@b.com", "secret123").is_err());
+        assert!(auth.sign_up("good_name", "bad-email", "secret123").is_err());
+        assert!(auth.sign_up("good_name", "a@b.com", "12345").is_err());
 
         // Sign in with username or email
         let s1 = auth.sign_in("yousef", "secret123").unwrap();

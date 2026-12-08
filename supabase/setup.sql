@@ -56,6 +56,27 @@ $$;
 
 grant execute on function public.get_email_by_username(text) to anon, authenticated;
 
+-- Check username & email availability before signing up (safe boolean-only RPC)
+create or replace function public.check_signup_availability(p_username text, p_email text)
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'username_exists', exists (
+      select 1 from public.profiles where lower(username) = lower(trim(p_username))
+    ),
+    'email_exists', exists (
+      select 1 from public.profiles where lower(email) = lower(trim(p_email))
+    ) or exists (
+      select 1 from auth.users where lower(email) = lower(trim(p_email))
+    )
+  );
+$$;
+
+grant execute on function public.check_signup_availability(text, text) to anon, authenticated;
+
 -- 2. Folders table
 create table if not exists public.folders (
   id uuid primary key default gen_random_uuid(),

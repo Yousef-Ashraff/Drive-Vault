@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
-use crate::auth::{AuthResponse, PublicUser};
+use crate::auth::{validate_signup_fields, AuthResponse, PublicUser};
 use crate::metadata::ActivityEvent;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{normalize_text, score_candidate, RecentSearchEntry, SearchSuggestion};
@@ -254,22 +254,78 @@ impl SupabaseBackend {
     }
 
     // ---------- Auth ----------
+    fn check_availability(&self, username: &str, email: &str) -> Result<(bool, bool), String> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/rest/v1/rpc/check_signup_availability",
+                self.config.url
+            ))
+            .header("apikey", &self.config.anon_key)
+            .json(&json!({
+                "p_username": username,
+                "p_email": email
+            }))
+            .send()
+            .map_err(|e| format!("Network error connecting to Supabase: {e}"))?;
+
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status == 404 {
+            // Fallback if user hasn't run add_signup_check.sql yet: check username via get_email_by_username
+            let u_rpc = self
+                .http
+                .post(format!(
+                    "{}/rest/v1/rpc/get_email_by_username",
+                    self.config.url
+                ))
+                .header("apikey", &self.config.anon_key)
+                .json(&json!({ "p_username": username }))
+                .send();
+            let username_exists = match u_rpc {
+                Ok(r) if r.status().is_success() => {
+                    let body = r.text().unwrap_or_default();
+                    serde_json::from_str::<Option<String>>(&body)
+                        .ok()
+                        .flatten()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
+            return Ok((username_exists, false));
+        }
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let username_exists = v
+            .get("username_exists")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let email_exists = v
+            .get("email_exists")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        Ok((username_exists, email_exists))
+    }
+
     pub fn sign_up(
         &self,
         username: &str,
         email: &str,
         password: &str,
     ) -> Result<AuthResponse, String> {
-        let username = username.trim();
-        let email = email.trim().to_lowercase();
-        if username.chars().count() < 2 {
-            return Err("Username must be at least 2 characters.".into());
+        let (username, email) = validate_signup_fields(username, email, password)?;
+
+        // Check username & email availability before calling Auth signup
+        let (username_exists, email_exists) = self.check_availability(&username, &email)?;
+        if username_exists {
+            return Err("This username already exists. Please choose another name.".into());
         }
-        if !email.contains('@') || !email.contains('.') {
-            return Err("Please enter a valid email address.".into());
-        }
-        if password.chars().count() < 6 {
-            return Err("Supabase passwords must be at least 6 characters.".into());
+        if email_exists {
+            return Err("This email is already used. Please write another email.".into());
         }
 
         let resp = self
@@ -287,11 +343,33 @@ impl SupabaseBackend {
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status >= 400 {
-            return Err(parse_supabase_error(&text, status));
+            let raw_err = parse_supabase_error(&text, status);
+            let lower = raw_err.to_lowercase();
+            if lower.contains("already registered") || lower.contains("already been registered") {
+                return Err("This email is already used. Please write another email.".into());
+            }
+            if lower.contains("database error saving new user") {
+                return Err("This username already exists. Please choose another name.".into());
+            }
+            if lower.contains("rate limit") {
+                return Err("Too many sign-up attempts. Please wait a minute and try again.".into());
+            }
+            return Err(raw_err);
         }
 
         let v: Value = serde_json::from_str(&text)
             .map_err(|_| "Unexpected response from Supabase Auth.".to_string())?;
+
+        // Supabase returns empty identities array when email already exists and confirmation is enabled
+        if let Some(identities) = v
+            .pointer("/user/identities")
+            .or_else(|| v.get("identities"))
+            .and_then(|x| x.as_array())
+        {
+            if identities.is_empty() {
+                return Err("This email is already used. Please write another email.".into());
+            }
+        }
 
         let access_token = match v.get("access_token").and_then(|x| x.as_str()) {
             Some(tok) if !tok.is_empty() => tok.to_string(),
@@ -316,7 +394,7 @@ impl SupabaseBackend {
 
         let public_user = PublicUser {
             id: user_id,
-            username: username.to_string(),
+            username,
             email,
             created_at,
         };
