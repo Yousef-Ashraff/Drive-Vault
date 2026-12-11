@@ -15,8 +15,8 @@ use crate::search::{suggest_items, HistoryManager};
 use crate::storage::{
     apply_folder_upload, create_folder, delete_item, download_file_to, download_folder_as_zip,
     download_folder_copy, enrich_files_with_audit, enrich_folders_with_audit,
-    enrich_metadata_with_audit, get_metadata, inspect_folder_upload, list_folder_files,
-    list_root_folders, upload_files_to_folder,
+    enrich_metadata_with_audit, get_local_storage_usage, get_metadata, inspect_folder_upload,
+    list_folder_files, list_root_folders, upload_files_to_folder,
 };
 use crate::supabase::SupabaseBackend;
 use crate::undo::{UndoAction, UndoManager};
@@ -492,6 +492,25 @@ fn handle_request(state: &AppState, mut req: Request) {
                 "data_dir": state.data_dir.to_string_lossy()
             }),
         ),
+
+        (Method::Get, "/api/storage/usage") => {
+            let res = match state.supabase {
+                Some(ref sb) => sb.get_storage_usage(&tok),
+                None => {
+                    let limit_gb: f64 = std::env::var("STORAGE_LIMIT_GB")
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| *v > 0.0 && v.is_finite())
+                        .unwrap_or(1.0);
+                    let limit_bytes = (limit_gb * 1024.0 * 1024.0 * 1024.0).round() as u64;
+                    get_local_storage_usage(&state.data_dir, limit_bytes)
+                }
+            };
+            match res {
+                Ok(usage) => json_response(200, &usage),
+                Err(e) => err_response(500, e),
+            }
+        }
 
         (Method::Get, "/api/folders") => {
             let res = match state.supabase {

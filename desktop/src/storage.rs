@@ -118,6 +118,59 @@ pub struct DeleteResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageUsage {
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub limit_bytes: u64,
+    pub used_human: String,
+    pub free_human: String,
+    pub limit_human: String,
+    pub percent: f64,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub plan_label: String,
+}
+
+pub fn build_storage_usage(
+    used_bytes: u64,
+    limit_bytes: u64,
+    total_files: usize,
+    total_folders: usize,
+    plan_label: String,
+) -> StorageUsage {
+    let safe_limit = limit_bytes.max(1);
+    let free_bytes = safe_limit.saturating_sub(used_bytes);
+    let pct = ((used_bytes as f64 / safe_limit as f64) * 100.0).min(100.0);
+    let percent = (pct * 100.0).round() / 100.0;
+    StorageUsage {
+        used_bytes,
+        free_bytes,
+        limit_bytes: safe_limit,
+        used_human: format_size(used_bytes),
+        free_human: format_size(free_bytes),
+        limit_human: format_size(safe_limit),
+        percent,
+        total_files,
+        total_folders,
+        plan_label,
+    }
+}
+
+pub fn get_local_storage_usage(data_dir: &Path, limit_bytes: u64) -> Result<StorageUsage, String> {
+    let folders = list_root_folders(data_dir)?;
+    let total_folders = folders.len();
+    let total_files: usize = folders.iter().map(|f| f.file_count).sum();
+    let used_bytes: u64 = folders.iter().map(|f| f.total_size_bytes).sum();
+    Ok(build_storage_usage(
+        used_bytes,
+        limit_bytes,
+        total_files,
+        total_folders,
+        "Local Storage".into(),
+    ))
+}
+
 pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;

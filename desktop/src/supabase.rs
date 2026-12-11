@@ -18,9 +18,9 @@ use crate::metadata::ActivityEvent;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{normalize_text, score_candidate, RecentSearchEntry, SearchSuggestion};
 use crate::storage::{
-    format_size, hash_file, snapshot_folder, validate_folder_name, DeleteResult, DiffFileEntry,
-    FileItem, FileUploadResult, FolderItem, FolderUploadInspection, FolderUploadResult,
-    ItemMetadata,
+    build_storage_usage, format_size, hash_file, snapshot_folder, validate_folder_name,
+    DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderItem, FolderUploadInspection,
+    FolderUploadResult, ItemMetadata, StorageUsage,
 };
 
 #[derive(Debug, Clone)]
@@ -28,6 +28,7 @@ pub struct SupabaseConfig {
     pub url: String,
     pub anon_key: String,
     pub bucket: String,
+    pub storage_limit_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -229,11 +230,19 @@ pub fn load_supabase_config(project_root: &Path) -> Option<SupabaseConfig> {
         }
     };
 
+    let limit_gb: f64 = get_val("STORAGE_LIMIT_GB", option_env!("DRIVE_VAULT_STORAGE_LIMIT_GB"))
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(1.0);
+    let storage_limit_bytes = (limit_gb * 1024.0 * 1024.0 * 1024.0).round() as u64;
+
     if url.starts_with("http") && !anon_key.is_empty() {
         Some(SupabaseConfig {
             url,
             anon_key,
             bucket,
+            storage_limit_bytes,
         })
     } else {
         None
@@ -815,6 +824,19 @@ impl SupabaseBackend {
             uploaded_by: row.uploaded_by.clone(),
             modified_by: Some(row.modified_by.clone()),
         }
+    }
+
+    pub fn get_storage_usage(&self, token: &str) -> Result<StorageUsage, String> {
+        let folders = self.fetch_all_folders(token)?;
+        let files = self.fetch_all_files(token)?;
+        let used_bytes: u64 = files.iter().map(|f| f.size_bytes.max(0) as u64).sum();
+        Ok(build_storage_usage(
+            used_bytes,
+            self.config.storage_limit_bytes,
+            files.len(),
+            folders.len(),
+            "Supabase Storage".into(),
+        ))
     }
 
     // ---------- Public Drive API ----------
