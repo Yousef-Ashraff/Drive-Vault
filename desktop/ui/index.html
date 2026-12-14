@@ -2100,6 +2100,41 @@
     showAuthError("");
   };
 
+  function attachResendButton(container, identifier) {
+    const wrap = document.createElement("div");
+    wrap.style.marginTop = "8px";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Resend Confirmation Email";
+    btn.style.cssText =
+      "border:1px solid currentColor;background:transparent;color:inherit;font-size:12px;font-weight:700;padding:4px 10px;border-radius:7px;cursor:pointer";
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+      try {
+        const res = await api("/api/auth/resend-confirmation", {
+          method: "POST",
+          body: JSON.stringify({ identifier }),
+        });
+        showAuthSuccess(res.message || "Confirmation email resent! Check your inbox.");
+      } catch (e) {
+        showAuthError(e.message || "Failed to resend confirmation email.");
+      }
+    };
+    wrap.appendChild(btn);
+    container.appendChild(wrap);
+  }
+
+  function showAuthSuccessWithResend(msg, identifier) {
+    showAuthSuccess(msg);
+    attachResendButton($("auth-success"), identifier);
+  }
+
+  function showAuthErrorWithResend(msg, identifier) {
+    showAuthError(msg);
+    attachResendButton($("auth-error"), identifier);
+  }
+
   $("btn-forgot-pw").onclick = () => {
     const prefill = ($("si-identifier")?.value || "").trim();
     openForgotPasswordModal(prefill);
@@ -2286,7 +2321,15 @@
       });
       onAuthSuccess(data);
     } catch (err) {
-      showAuthError(err.message);
+      const msg = err.message || "Sign in failed.";
+      if (msg.toLowerCase().includes("email not confirmed")) {
+        showAuthErrorWithResend(
+          "Your email is not confirmed yet. Please check your inbox and click the confirmation link.",
+          ident
+        );
+      } else {
+        showAuthError(msg);
+      }
     } finally {
       btn.disabled = false;
       btn.textContent = "Sign In";
@@ -2363,7 +2406,10 @@
       const msg = err.message || "Sign up failed.";
       const lower = msg.toLowerCase();
       if (lower.startsWith("account created")) {
-        showAuthSuccess(msg);
+        $("signup-form").reset();
+        $("tab-signin").click();
+        if ($("si-identifier")) $("si-identifier").value = email;
+        showAuthSuccessWithResend(msg, email);
       } else {
         showAuthError(msg);
         if (lower.includes("username")) markFieldInvalid("su-username");

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Email Confirmed — Drive Vault</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+      background: linear-gradient(135deg, #eef4ff 0%, #f8fafd 55%, #eef7f1 100%);
+      color: #1f2937;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: #ffffff;
+      border: 1px solid #dfe4ec;
+      border-radius: 20px;
+      padding: 36px 32px;
+      text-align: center;
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12);
+    }
+    .icon {
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      margin: 0 auto 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+      font-weight: 700;
+      background: #e6f4ea;
+      color: #188038;
+    }
+    .icon.err {
+      background: #fce8e6;
+      color: #d93025;
+    }
+    h1 { font-size: 22px; margin-bottom: 10px; }
+    p { font-size: 14.5px; color: #5f6368; line-height: 1.6; }
+    .pill {
+      display: inline-block;
+      margin-top: 20px;
+      padding: 8px 16px;
+      border-radius: 99px;
+      background: #eef4ff;
+      color: #1a73e8;
+      font-size: 13px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="card" id="card">
+    <div class="icon" id="ico">&#10003;</div>
+    <h1 id="title">Email Confirmed!</h1>
+    <p id="desc">Your <strong>Drive Vault</strong> account is now active. You can close this browser tab and sign in inside the Drive Vault desktop app.</p>
+    <div class="pill">Drive Vault</div>
+  </div>
+  <script>
+    (function () {
+      const hash = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+      const query = new URLSearchParams(window.location.search || "");
+      const errDesc = hash.get("error_description") || query.get("error_description") || "";
+      if (errDesc) {
+        const ico = document.getElementById("ico");
+        ico.classList.add("err");
+        ico.innerHTML = "&#10005;";
+        document.getElementById("title").textContent = "Confirmation Link Expired";
+        document.getElementById("desc").textContent =
+          errDesc + " Please open Drive Vault and click Resend Confirmation Email.";
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -508,9 +508,11 @@ impl SupabaseBackend {
             return Err("This email is already used. Please write another email.".into());
         }
 
+        let confirm_redirect = "https://yousef-ashraff.github.io/Drive-Vault/confirm-email.html";
         let resp = self
             .http
             .post(format!("{}/auth/v1/signup", self.config.url))
+            .query(&[("redirect_to", confirm_redirect)])
             .header("apikey", &self.config.anon_key)
             .json(&json!({
                 "email": email,
@@ -554,10 +556,9 @@ impl SupabaseBackend {
         let access_token = match v.get("access_token").and_then(|x| x.as_str()) {
             Some(tok) if !tok.is_empty() => tok.to_string(),
             _ => {
-                return Err(
-                    "Account created! Please check your email to confirm your account (or disable 'Confirm email' in Supabase Auth -> Providers -> Email), then Sign In."
-                        .into(),
-                );
+                return Err(format!(
+                    "Account created! We sent a confirmation link to {email}. Please check your inbox (and Spam folder), click the link to activate your account, then Sign In."
+                ));
             }
         };
 
@@ -859,6 +860,34 @@ impl SupabaseBackend {
             .send();
 
         Ok("Password updated successfully! You can now sign in with your new password.".into())
+    }
+
+    pub fn resend_confirmation(&self, identifier: &str) -> Result<String, String> {
+        let email = self.resolve_identifier_to_email(identifier)?;
+        let confirm_redirect = "https://yousef-ashraff.github.io/Drive-Vault/confirm-email.html";
+        let resp = self
+            .http
+            .post(format!("{}/auth/v1/resend", self.config.url))
+            .query(&[("redirect_to", confirm_redirect)])
+            .header("apikey", &self.config.anon_key)
+            .json(&json!({
+                "type": "signup",
+                "email": email
+            }))
+            .send()
+            .map_err(|e| format!("Network error resending confirmation email: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            let err = parse_supabase_error(&text, status);
+            if err.to_lowercase().contains("rate limit") {
+                return Err("Too many email requests. Please wait a minute and try again.".into());
+            }
+            return Err(err);
+        }
+        Ok(format!(
+            "Confirmation email resent to {email}. Please check your inbox (and Spam folder)."
+        ))
     }
 
     // ---------- REST & Storage helpers ----------

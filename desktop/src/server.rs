@@ -547,6 +547,24 @@ fn handle_request(state: &AppState, mut req: Request) {
         return;
     }
 
+    if method == Method::Post && path == "/api/auth/resend-confirmation" {
+        let resp = match read_json_body::<ForgotPasswordReq>(&mut req) {
+            Ok(body) => match state.supabase {
+                Some(ref sb) => match sb.resend_confirmation(&body.identifier) {
+                    Ok(message) => json_response(200, &json!({ "ok": true, "message": message })),
+                    Err(e) => err_response(400, e),
+                },
+                None => err_response(
+                    400,
+                    "Email confirmation is only available in Cloud (Supabase) mode.",
+                ),
+            },
+            Err(e) => err_response(400, e),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
     // Protected endpoints
     let active = match require_auth(state, &req) {
         Ok(a) => a,
