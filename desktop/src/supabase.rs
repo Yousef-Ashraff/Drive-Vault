@@ -203,6 +203,8 @@ struct SbFolderRow {
     name: String,
     #[allow(dead_code)]
     normalized_name: String,
+    #[serde(default)]
+    storage_account_id: Option<String>,
     created_by: String,
     created_at: String,
     uploaded_by: Option<String>,
@@ -1692,6 +1694,19 @@ impl SupabaseBackend {
             return Err(format!("Folder '{}' already exists.", ex.name));
         }
 
+        let mut chosen_drive_id: Option<String> = None;
+        let storage_account_id: String = if self.config.storage_provider == "gdrive" {
+            let pool = self.prefetch_upload_pool(token, None);
+            if let Some(drive_id) = pool.first_available_drive_id() {
+                chosen_drive_id = Some(drive_id.clone());
+                format!("gdrive:{drive_id}")
+            } else {
+                "supabase".into()
+            }
+        } else {
+            "supabase".into()
+        };
+
         let now = Utc::now().to_rfc3339();
         let mut created: Vec<SbFolderRow> = self.rest_post(
             token,
@@ -1699,6 +1714,7 @@ impl SupabaseBackend {
             &json!({
                 "name": clean,
                 "normalized_name": normalize_text(&clean),
+                "storage_account_id": storage_account_id,
                 "created_by": actor,
                 "created_at": now,
                 "modified_by": actor,
@@ -1710,11 +1726,8 @@ impl SupabaseBackend {
         let row = created
             .pop()
             .ok_or_else(|| "Failed to create folder in Supabase.".to_string())?;
-        if self.config.storage_provider == "gdrive" {
-            let pool = self.prefetch_upload_pool(token, None);
-            if let Some(drive_id) = pool.first_available_drive_id() {
-                let _ = self.gdrive_ensure_folder(token, &drive_id, &row.name);
-            }
+        if let Some(ref drive_id) = chosen_drive_id {
+            let _ = self.gdrive_ensure_folder(token, drive_id, &row.name);
         }
         self.log_activity(token, "folder", &row.id, "Created folder", actor, "Folder created");
 
@@ -1810,15 +1823,37 @@ impl SupabaseBackend {
                 let mut location_parts: Vec<String> = Vec::new();
                 let mut path_parts: Vec<String> = Vec::new();
 
-                if file_rows.is_empty() && self.config.storage_provider == "gdrive" {
-                    let accounts = self.fetch_gdrive_accounts(token, false);
-                    if let Some(acc) = accounts
-                        .iter()
-                        .find(|a| a.ok && a.free_bytes > SAFETY_BUFFER_BYTES)
-                        .or_else(|| accounts.first())
-                    {
-                        location_parts.push(self.format_gdrive_label(acc));
-                        path_parts.push(self.format_gdrive_path(acc, &folder.name));
+                if file_rows.is_empty() {
+                    if let Some(ref sa_id) = folder.storage_account_id {
+                        if let Some(gid) = sa_id.strip_prefix("gdrive:") {
+                            let info = self.find_cached_account(token, gid);
+                            location_parts.push(self.format_gdrive_label(&info));
+                            path_parts.push(self.format_gdrive_path(&info, &folder.name));
+                        } else {
+                            location_parts
+                                .push(format!("Supabase Storage ({})", self.config.bucket));
+                            path_parts.push(format!(
+                                "Supabase / {} / {}",
+                                self.config.bucket, folder.name
+                            ));
+                        }
+                    } else if self.config.storage_provider == "gdrive" {
+                        let accounts = self.fetch_gdrive_accounts(token, false);
+                        if let Some(acc) = accounts
+                            .iter()
+                            .find(|a| a.ok && a.free_bytes > SAFETY_BUFFER_BYTES)
+                            .or_else(|| accounts.first())
+                        {
+                            location_parts.push(self.format_gdrive_label(acc));
+                            path_parts.push(self.format_gdrive_path(acc, &folder.name));
+                        } else {
+                            location_parts
+                                .push(format!("Supabase Storage ({})", self.config.bucket));
+                            path_parts.push(format!(
+                                "Supabase / {} / {}",
+                                self.config.bucket, folder.name
+                            ));
+                        }
                     } else {
                         location_parts.push(format!("Supabase Storage ({})", self.config.bucket));
                         path_parts.push(format!(
@@ -2833,7 +2868,13 @@ impl SupabaseBackend {
 
         let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
         let was_empty = existing_rows.is_empty();
-        let affinity = Self::detect_folder_affinity(&existing_rows);
+        let affinity = Self::detect_folder_affinity(&existing_rows).or_else(|| {
+            folder
+                .storage_account_id
+                .as_deref()
+                .and_then(|s| s.strip_prefix("gdrive:"))
+                .map(|s| s.to_string())
+        });
         let mut existing_names: Vec<String> = existing_rows
             .into_iter()
             .map(|f| f.relative_in_folder.to_lowercase())
@@ -2875,11 +2916,19 @@ impl SupabaseBackend {
                 Ok((_, chosen_target)) => {
                     if was_empty && !cleaned_empty_ghost {
                         cleaned_empty_ghost = true;
-                        let keep_id = match &chosen_target {
-                            PoolTarget::GDrive { account_id, .. } => Some(account_id.as_str()),
-                            PoolTarget::Supabase => None,
+                        let (keep_id, new_sa_id) = match &chosen_target {
+                            PoolTarget::GDrive { account_id, .. } => {
+                                (Some(account_id.as_str()), format!("gdrive:{account_id}"))
+                            }
+                            PoolTarget::Supabase => (None, "supabase".to_string()),
                         };
                         self.cleanup_empty_folder_on_other_drives(token, &folder.name, keep_id);
+                        let _ = self.rest_patch(
+                            token,
+                            "folders",
+                            &[("id", format!("eq.{}", folder.id))],
+                            &json!({ "storage_account_id": new_sa_id }),
+                        );
                     }
                     existing_names.push(lower);
                     uploaded.push(file_name.clone());

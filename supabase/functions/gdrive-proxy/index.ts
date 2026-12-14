@@ -686,7 +686,9 @@ Deno.serve(async (req: Request) => {
 
       // Load existing folders & files from Postgres
       const [foldersResp, filesResp] = await Promise.all([
-        fetch(`${svc.url}/rest/v1/folders?select=id,name,normalized_name`, { headers: svc.headers }),
+        fetch(`${svc.url}/rest/v1/folders?select=id,name,normalized_name,storage_account_id,created_by`, {
+          headers: svc.headers,
+        }),
         fetch(`${svc.url}/rest/v1/files?select=id,folder_id,relative_in_folder,storage_key`, {
           headers: svc.headers,
         }),
@@ -695,13 +697,18 @@ Deno.serve(async (req: Request) => {
       const folderRows = foldersResp.ok ? await foldersResp.json().catch(() => []) : [];
       const fileRows = filesResp.ok ? await filesResp.json().catch(() => []) : [];
 
-      const folderByNorm = new Map<string, { id: string; name: string }>();
+      const folderByNorm = new Map<
+        string,
+        { id: string; name: string; storage_account_id: string | null; created_by: string }
+      >();
       if (Array.isArray(folderRows)) {
         for (const row of folderRows) {
           if (row.normalized_name && row.id) {
             folderByNorm.set(String(row.normalized_name), {
               id: String(row.id),
               name: String(row.name || ""),
+              storage_account_id: row.storage_account_id ? String(row.storage_account_id) : null,
+              created_by: String(row.created_by || ""),
             });
           }
         }
@@ -734,6 +741,23 @@ Deno.serve(async (req: Request) => {
         }
         accountsChecked += 1;
 
+        // Resolve human-readable account identity for metadata & audit trail
+        const accMeta = await fetchAccountQuota(acc).catch(() => null);
+        const identityParts: string[] = [];
+        if (accMeta?.root_folder_name) identityParts.push(accMeta.root_folder_name);
+        else if (acc.label) identityParts.push(acc.label);
+        if (accMeta?.account_name && accMeta?.account_email) {
+          identityParts.push(`${accMeta.account_name} <${accMeta.account_email}>`);
+        } else if (accMeta?.account_email) {
+          identityParts.push(accMeta.account_email);
+        } else if (accMeta?.account_name) {
+          identityParts.push(accMeta.account_name);
+        }
+        const syncActor = identityParts.length
+          ? `Google Drive Sync (${identityParts.join(" — ")})`
+          : `Google Drive Sync (Google Drive #${acc.id})`;
+        const storageAccountKey = `gdrive:${acc.id}`;
+
         const rootChildren = await listDirectChildren(accessToken, acc.root_folder_id);
         for (const child of rootChildren) {
           if (child.mimeType !== FOLDER_MIME) continue;
@@ -752,16 +776,22 @@ Deno.serve(async (req: Request) => {
               body: JSON.stringify({
                 name: folderName,
                 normalized_name: norm,
-                created_by: "Google Drive Sync",
+                storage_account_id: storageAccountKey,
+                created_by: syncActor,
                 created_at: createdIso,
-                modified_by: "Google Drive Sync",
+                modified_by: syncActor,
                 modified_at: modifiedIso,
               }),
             });
             if (insFolder.ok) {
               const inserted = await insFolder.json().catch(() => []);
               if (Array.isArray(inserted) && inserted[0]?.id) {
-                folderEntry = { id: String(inserted[0].id), name: folderName };
+                folderEntry = {
+                  id: String(inserted[0].id),
+                  name: folderName,
+                  storage_account_id: storageAccountKey,
+                  created_by: syncActor,
+                };
                 folderByNorm.set(norm, folderEntry);
                 syncedFolders += 1;
 
@@ -772,12 +802,29 @@ Deno.serve(async (req: Request) => {
                     target_type: "folder",
                     target_id: folderEntry.id,
                     action: "Synced from Google Drive",
-                    actor: "Google Drive Sync",
-                    details: `Discovered in Google Drive #${acc.id}`,
+                    actor: syncActor,
+                    details: `Discovered in ${identityParts.join(" — ") || `Google Drive #${acc.id}`}`,
                   }),
                 }).catch(() => {});
               }
             }
+          } else if (!folderEntry.storage_account_id || folderEntry.created_by === "Google Drive Sync") {
+            // Backfill exact Drive account & actor for previously synced empty folders
+            const patchBody: Record<string, unknown> = {};
+            if (!folderEntry.storage_account_id) {
+              patchBody.storage_account_id = storageAccountKey;
+              folderEntry.storage_account_id = storageAccountKey;
+            }
+            if (folderEntry.created_by === "Google Drive Sync") {
+              patchBody.created_by = syncActor;
+              patchBody.modified_by = syncActor;
+              folderEntry.created_by = syncActor;
+            }
+            await fetch(`${svc.url}/rest/v1/folders?id=eq.${encodeURIComponent(folderEntry.id)}`, {
+              method: "PATCH",
+              headers: svc.headers,
+              body: JSON.stringify(patchBody),
+            }).catch(() => {});
           }
 
           if (!folderEntry) continue;
@@ -832,11 +879,11 @@ Deno.serve(async (req: Request) => {
                   extension: ext,
                   size_bytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
                   sha256: item.sha256Checksum || "",
-                  created_by: "Google Drive Sync",
+                  created_by: syncActor,
                   created_at: createdIso,
-                  uploaded_by: "Google Drive Sync",
+                  uploaded_by: syncActor,
                   uploaded_at: createdIso,
-                  modified_by: "Google Drive Sync",
+                  modified_by: syncActor,
                   modified_at: modifiedIso,
                 }),
               });

@@ -83,6 +83,7 @@ create table if not exists public.folders (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   normalized_name text not null unique,
+  storage_account_id text,
   created_by text not null default 'System',
   created_at timestamptz not null default now(),
   uploaded_by text,
