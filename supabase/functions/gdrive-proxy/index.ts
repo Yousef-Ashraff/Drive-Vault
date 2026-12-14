@@ -666,11 +666,8 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { removed: true, message: `Removed Google Drive #${accountId}.` });
     }
 
-    // Admin: list all members with active status and admin role
+    // Members directory: all signed-in users can view; only admins can promote/remove
     if (payload.action === "admin-list-members") {
-      if (!user.is_admin) {
-        return jsonResp(403, { error: "Admin permission required to view members." });
-      }
       const svc = getServiceHeaders();
       if (!svc) {
         return jsonResp(500, { error: "Server service role key is not configured." });

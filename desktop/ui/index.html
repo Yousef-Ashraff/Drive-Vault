@@ -1627,7 +1627,7 @@
 
     <!-- User Chip -->
     <div class="user-chip">
-      <button class="btn btn-admin-nav hidden" id="btn-admin-page" type="button" title="Admin Panel — Manage Members &amp; Storage">Admin</button>
+      <button class="btn btn-admin-nav" id="btn-admin-page" type="button" title="Members Directory">Members</button>
       <button class="btn btn-ghost" id="btn-shortcuts" type="button" title="Keyboard Shortcuts (Ctrl+/)">Shortcuts</button>
       <div class="user-avatar" id="user-avatar">U</div>
       <span class="user-name" id="user-name">User</span>
@@ -2248,7 +2248,8 @@
     if (addBtn) addBtn.classList.add("hidden");
     const adminNav = $("btn-admin-page");
     if (adminNav) {
-      adminNav.classList.add("hidden");
+      adminNav.textContent = "Members";
+      adminNav.title = "Members Directory";
       adminNav.classList.remove("active");
     }
     persistSession();
@@ -2269,7 +2270,6 @@
   };
 
   $("btn-admin-page").onclick = () => {
-    if (!state.adminStorage.is_admin) return;
     state.view = state.view === "admin" ? "drive" : "admin";
     loadCurrentView();
   };
@@ -2294,12 +2294,15 @@
     if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
     const adminNav = $("btn-admin-page");
     if (adminNav) {
-      adminNav.classList.toggle("hidden", !state.adminStorage.is_admin);
+      adminNav.textContent = state.adminStorage.is_admin ? "Admin" : "Members";
+      adminNav.title = state.adminStorage.is_admin
+        ? "Admin Panel — Manage Members & Storage"
+        : "Members Directory (Read-Only)";
       adminNav.classList.toggle("active", state.view === "admin");
     }
-    if (!state.adminStorage.is_admin && state.view === "admin") {
-      state.view = "drive";
-      loadCurrentView();
+    if (state.view === "admin") {
+      renderToolbar();
+      renderAdminPage();
     }
     if (lastStorageUsage && !$("storage-popover").classList.contains("hidden")) {
       renderStoragePopover(lastStorageUsage);
@@ -2329,12 +2332,15 @@
     if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
     const adminNav = $("btn-admin-page");
     if (adminNav) {
-      adminNav.classList.toggle("hidden", !state.adminStorage.is_admin);
+      adminNav.textContent = state.adminStorage.is_admin ? "Admin" : "Members";
+      adminNav.title = state.adminStorage.is_admin
+        ? "Admin Panel — Manage Members & Storage"
+        : "Members Directory (Read-Only)";
       adminNav.classList.toggle("active", state.view === "admin");
     }
-    if (!state.adminStorage.is_admin && state.view === "admin") {
-      state.view = "drive";
-      loadCurrentView();
+    if (state.view === "admin") {
+      renderToolbar();
+      renderAdminPage();
     }
 
     if (!list.length) {
@@ -2724,6 +2730,7 @@
   function renderAdminPage() {
     if (state.view !== "admin") return;
     const panel = $("content-panel");
+    const isAdmin = Boolean(state.adminStorage.is_admin);
     const all = state.adminMembers || [];
     const totalCount = all.length;
     const adminCount = all.filter((m) => m.is_admin).length;
@@ -2732,6 +2739,9 @@
       lastStorageUsage && Array.isArray(lastStorageUsage.storages)
         ? lastStorageUsage.storages.length
         : 0;
+
+    const badge = $("item-count-badge");
+    if (badge) badge.textContent = `${totalCount} member(s)`;
 
     const q = (state.adminMemberFilter || "").trim().toLowerCase();
     const filtered = q
@@ -2742,6 +2752,7 @@
         )
       : all;
 
+    const colSpan = isAdmin ? 6 : 5;
     const rowsHtml = filtered.length
       ? filtered
           .map((m) => {
@@ -2753,17 +2764,21 @@
               ? `<span class="pill-badge pill-admin">Admin</span>`
               : `<span class="pill-badge pill-member">Member</span>`;
 
-            let actionHtml = "";
-            if (m.is_self) {
-              actionHtml = `<span style="font-size:12px;color:var(--text-muted);font-weight:600">Current Admin</span>`;
-            } else {
-              const roleBtn = m.is_admin
-                ? `<button class="btn btn-secondary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="0">Remove Admin</button>`
-                : m.is_active
-                  ? `<button class="btn btn-primary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="1">Make Admin</button>`
-                  : `<span style="font-size:12px;color:var(--text-muted)">Must be active</span>`;
-              const removeBtn = `<button class="btn btn-danger-outline" type="button" style="padding:5px 10px;font-size:12px" data-remove-member-id="${esc(m.id)}" data-remove-member-name="${esc(m.username)}" data-remove-member-email="${esc(m.email)}">Remove</button>`;
-              actionHtml = `<div style="display:inline-flex;align-items:center;gap:6px;justify-content:flex-end">${roleBtn}${removeBtn}</div>`;
+            let actionCol = "";
+            if (isAdmin) {
+              let actionHtml = "";
+              if (m.is_self) {
+                actionHtml = `<span style="font-size:12px;color:var(--text-muted);font-weight:600">Current Admin</span>`;
+              } else {
+                const roleBtn = m.is_admin
+                  ? `<button class="btn btn-secondary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="0">Remove Admin</button>`
+                  : m.is_active
+                    ? `<button class="btn btn-primary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="1">Make Admin</button>`
+                    : `<span style="font-size:12px;color:var(--text-muted)">Must be active</span>`;
+                const removeBtn = `<button class="btn btn-danger-outline" type="button" style="padding:5px 10px;font-size:12px" data-remove-member-id="${esc(m.id)}" data-remove-member-name="${esc(m.username)}" data-remove-member-email="${esc(m.email)}">Remove</button>`;
+                actionHtml = `<div style="display:inline-flex;align-items:center;gap:6px;justify-content:flex-end">${roleBtn}${removeBtn}</div>`;
+              }
+              actionCol = `<td style="text-align:right">${actionHtml}</td>`;
             }
 
             return `
@@ -2781,12 +2796,12 @@
                 <td>${statusPill}</td>
                 <td>${rolePill}</td>
                 <td style="font-size:12.5px;color:var(--text-muted)">${esc(fmtAdminDate(m.last_sign_in_at || m.created_at))}</td>
-                <td style="text-align:right">${actionHtml}</td>
+                ${actionCol}
               </tr>
             `;
           })
           .join("")
-      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:24px">No members matched your search.</td></tr>`;
+      : `<tr><td colspan="${colSpan}" style="text-align:center;color:var(--text-muted);padding:24px">No members matched your search.</td></tr>`;
 
     panel.innerHTML = `
       <div class="admin-page-wrap">
@@ -2811,8 +2826,12 @@
 
         <div class="admin-section-head">
           <div>
-            <h3>Members &amp; Admin Permissions</h3>
-            <p style="font-size:12.5px;color:var(--text-muted);margin-top:2px">Promote any active member to Admin so they can manage storage pools and members.</p>
+            <h3>${isAdmin ? "Members &amp; Admin Permissions" : "Members Directory"}</h3>
+            <p style="font-size:12.5px;color:var(--text-muted);margin-top:2px">${
+              isAdmin
+                ? "Promote any active member to Admin or remove member accounts."
+                : "View all Drive Vault members and their roles (read-only)."
+            }</p>
           </div>
           <input class="admin-search-input" id="admin-member-search" type="text" placeholder="Filter by username or email..." value="${esc(state.adminMemberFilter)}" />
         </div>
@@ -2825,7 +2844,7 @@
               <th>Status</th>
               <th>Role</th>
               <th>Last Active</th>
-              <th style="text-align:right">Action</th>
+              ${isAdmin ? `<th style="text-align:right">Action</th>` : ""}
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -2999,21 +3018,24 @@
     const actions = $("toolbar-actions");
 
     if (state.view === "admin") {
+      const isAdmin = Boolean(state.adminStorage.is_admin);
       bc.innerHTML = `
         <button class="crumb-btn" id="btn-admin-back" type="button">&larr; My Drive</button>
         <span class="crumb-sep">/</span>
-        <span class="crumb-current">Admin Panel</span>
+        <span class="crumb-current">${isAdmin ? "Admin Panel" : "Members"}</span>
         <span class="crumb-count" id="item-count-badge">${state.adminMembers.length} member(s)</span>
       `;
       actions.innerHTML = `
-        <button class="btn btn-primary" id="btn-admin-page-add-drive" type="button">+ Add Google Drive</button>
+        ${isAdmin ? `<button class="btn btn-primary" id="btn-admin-page-add-drive" type="button">+ Add Google Drive</button>` : ""}
         <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh Members">&#x21bb;</button>
       `;
       $("btn-admin-back").onclick = () => {
         state.view = "drive";
         loadCurrentView();
       };
-      $("btn-admin-page-add-drive").onclick = openAddGoogleDriveModal;
+      if (isAdmin && $("btn-admin-page-add-drive")) {
+        $("btn-admin-page-add-drive").onclick = openAddGoogleDriveModal;
+      }
       $("btn-refresh").onclick = () => loadAdminMembers();
       return;
     }
