@@ -28,6 +28,7 @@ pub struct SupabaseConfig {
     pub url: String,
     pub anon_key: String,
     pub bucket: String,
+    pub storage_provider: String, // "supabase" | "gdrive"
     pub storage_limit_bytes: u64,
 }
 
@@ -230,6 +231,19 @@ pub fn load_supabase_config(project_root: &Path) -> Option<SupabaseConfig> {
         }
     };
 
+    let storage_provider = {
+        let p = get_val(
+            "STORAGE_PROVIDER",
+            option_env!("DRIVE_VAULT_STORAGE_PROVIDER"),
+        )
+        .to_lowercase();
+        if p == "gdrive" {
+            "gdrive".to_string()
+        } else {
+            "supabase".to_string()
+        }
+    };
+
     let limit_gb: f64 = get_val("STORAGE_LIMIT_GB", option_env!("DRIVE_VAULT_STORAGE_LIMIT_GB"))
         .parse::<f64>()
         .ok()
@@ -242,6 +256,7 @@ pub fn load_supabase_config(project_root: &Path) -> Option<SupabaseConfig> {
             url,
             anon_key,
             bucket,
+            storage_provider,
             storage_limit_bytes,
         })
     } else {
@@ -667,6 +682,74 @@ impl SupabaseBackend {
         Ok(())
     }
 
+    fn gdrive_proxy_url(&self) -> String {
+        format!("{}/functions/v1/gdrive-proxy", self.config.url)
+    }
+
+    fn gdrive_upload_file(
+        &self,
+        token: &str,
+        local_path: &Path,
+        file_name: &str,
+    ) -> Result<String, String> {
+        let content_type = guess_content_type(file_name);
+
+        // 1. Ask Edge Function to open a Google Drive resumable upload session
+        let init_resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "create-upload-url",
+                "file_name": file_name,
+                "content_type": content_type
+            }))
+            .send()
+            .map_err(|e| format!("Google Drive proxy network error: {e}"))?;
+
+        let init_status = init_resp.status().as_u16();
+        let init_text = init_resp.text().unwrap_or_default();
+        if init_status >= 400 {
+            return Err(parse_supabase_error(&init_text, init_status));
+        }
+
+        let init_json: Value = serde_json::from_str(&init_text)
+            .map_err(|_| "Invalid response from gdrive-proxy.".to_string())?;
+        let upload_url = init_json
+            .get("upload_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing upload_url from gdrive-proxy.".to_string())?;
+
+        // 2. Upload file bytes directly to Google Drive resumable session URL
+        let bytes =
+            fs::read(local_path).map_err(|e| format!("Failed to read '{}': {e}", file_name))?;
+        let put_resp = self
+            .http
+            .put(upload_url)
+            .header("Content-Type", content_type)
+            .body(bytes)
+            .send()
+            .map_err(|e| format!("Google Drive upload error: {e}"))?;
+
+        let put_status = put_resp.status().as_u16();
+        let put_text = put_resp.text().unwrap_or_default();
+        if put_status >= 400 {
+            return Err(format!(
+                "Google Drive upload failed (HTTP {put_status}): {put_text}"
+            ));
+        }
+
+        let put_json: Value = serde_json::from_str(&put_text)
+            .map_err(|_| "Unexpected response from Google Drive upload.".to_string())?;
+        let file_id = put_json
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Google Drive did not return a file ID.".to_string())?;
+
+        Ok(format!("gdrive:{file_id}"))
+    }
+
     fn storage_upload_file(
         &self,
         token: &str,
@@ -698,6 +781,29 @@ impl SupabaseBackend {
     }
 
     fn storage_download_bytes(&self, token: &str, storage_key: &str) -> Result<Vec<u8>, String> {
+        if let Some(gdrive_id) = storage_key.strip_prefix("gdrive:") {
+            let resp = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({
+                    "action": "download",
+                    "file_id": gdrive_id
+                }))
+                .send()
+                .map_err(|e| format!("Google Drive download network error: {e}"))?;
+            let status = resp.status().as_u16();
+            if status >= 400 {
+                let text = resp.text().unwrap_or_default();
+                return Err(parse_supabase_error(&text, status));
+            }
+            return resp
+                .bytes()
+                .map(|b| b.to_vec())
+                .map_err(|e| format!("Failed to read Google Drive bytes: {e}"));
+        }
+
         let resp = self
             .http
             .get(format!(
@@ -722,16 +828,41 @@ impl SupabaseBackend {
         if keys.is_empty() {
             return;
         }
-        let _ = self
-            .http
-            .delete(format!(
-                "{}/storage/v1/object/{}",
-                self.config.url, self.config.bucket
-            ))
-            .header("apikey", &self.config.anon_key)
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&json!({ "prefixes": keys }))
-            .send();
+        let mut gdrive_ids = Vec::new();
+        let mut sb_keys = Vec::new();
+        for k in keys {
+            if let Some(gid) = k.strip_prefix("gdrive:") {
+                gdrive_ids.push(gid.to_string());
+            } else {
+                sb_keys.push(k.clone());
+            }
+        }
+
+        if !gdrive_ids.is_empty() {
+            let _ = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({
+                    "action": "delete",
+                    "file_ids": gdrive_ids
+                }))
+                .send();
+        }
+
+        if !sb_keys.is_empty() {
+            let _ = self
+                .http
+                .delete(format!(
+                    "{}/storage/v1/object/{}",
+                    self.config.url, self.config.bucket
+                ))
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "prefixes": sb_keys }))
+                .send();
+        }
     }
 
     fn log_activity(
@@ -829,6 +960,35 @@ impl SupabaseBackend {
     pub fn get_storage_usage(&self, token: &str) -> Result<StorageUsage, String> {
         let folders = self.fetch_all_folders(token)?;
         let files = self.fetch_all_files(token)?;
+
+        if self.config.storage_provider == "gdrive" {
+            if let Ok(resp) = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "action": "quota" }))
+                .send()
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>() {
+                        let used = v.get("used_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let limit = v
+                            .get("limit_bytes")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(15 * 1024 * 1024 * 1024);
+                        return Ok(build_storage_usage(
+                            used,
+                            limit,
+                            files.len(),
+                            folders.len(),
+                            "Google Drive Storage".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
         let used_bytes: u64 = files.iter().map(|f| f.size_bytes.max(0) as u64).sum();
         Ok(build_storage_usage(
             used_bytes,
@@ -1397,10 +1557,15 @@ impl SupabaseBackend {
             .unwrap_or_default();
         let (size_bytes, file_hash) = hash_file(local_file)?;
         let file_id = Uuid::new_v4().to_string();
-        let storage_key = make_storage_key(folder_id, &file_id, &ext);
         let now = Utc::now().to_rfc3339();
 
-        self.storage_upload_file(token, &storage_key, local_file, &file_name)?;
+        let storage_key = if self.config.storage_provider == "gdrive" {
+            self.gdrive_upload_file(token, local_file, &file_name)?
+        } else {
+            let key = make_storage_key(folder_id, &file_id, &ext);
+            self.storage_upload_file(token, &key, local_file, &file_name)?;
+            key
+        };
 
         let ins = self.rest_post_unit(
             token,

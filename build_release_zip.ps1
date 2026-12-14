@@ -34,6 +34,7 @@ Get-Content $EnvFile | ForEach-Object {
 $sbUrl = $envVars["SUPABASE_URL"]
 $sbKey = $envVars["SUPABASE_ANON_KEY"]
 $sbBucket = if ($envVars["SUPABASE_BUCKET"]) { $envVars["SUPABASE_BUCKET"] } else { "drive-vault" }
+$sbProvider = if ($envVars["STORAGE_PROVIDER"]) { $envVars["STORAGE_PROVIDER"] } else { "supabase" }
 $sbLimitGb = if ($envVars["STORAGE_LIMIT_GB"]) { $envVars["STORAGE_LIMIT_GB"] } else { "1" }
 
 if (-not $sbUrl -or -not $sbKey) {
@@ -53,6 +54,7 @@ if ($wl -and (Test-Path "$($wl.FullName)\mingw64\bin")) {
 $env:DRIVE_VAULT_SUPABASE_URL = $sbUrl
 $env:DRIVE_VAULT_SUPABASE_ANON_KEY = $sbKey
 $env:DRIVE_VAULT_SUPABASE_BUCKET = $sbBucket
+$env:DRIVE_VAULT_STORAGE_PROVIDER = $sbProvider
 $env:DRIVE_VAULT_STORAGE_LIMIT_GB = $sbLimitGb
 
 Write-Host "=== Running Rust tests ===" -ForegroundColor Cyan
