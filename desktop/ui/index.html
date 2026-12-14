@@ -505,6 +505,10 @@
   }
 
   /* ---------- STORAGE CAPACITY FOOTER BAR ---------- */
+  .storage-bar-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
   .storage-bar {
     background: var(--surface);
     border-top: 1px solid var(--border);
@@ -512,18 +516,127 @@
     display: flex;
     align-items: center;
     gap: 18px;
-    flex-shrink: 0;
     font-size: 13px;
   }
-  .storage-label {
-    display: flex;
+  .storage-toggle-btn {
+    display: inline-flex;
     align-items: center;
     gap: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    border-radius: 8px;
+    padding: 4px 8px;
+    margin-left: -8px;
+    font-size: 13px;
     font-weight: 700;
     color: var(--text);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .storage-toggle-btn:hover,
+  .storage-toggle-btn.open {
+    background: var(--surface-active);
+    border-color: #c2d7fa;
+  }
+  .storage-toggle-btn svg.cloud-ico { color: var(--primary); flex-shrink: 0; }
+  .storage-chevron {
+    color: var(--text-muted);
+    transition: transform 0.2s ease;
+    flex-shrink: 0;
+  }
+  .storage-toggle-btn.open .storage-chevron {
+    transform: rotate(180deg);
+    color: var(--primary);
+  }
+  .storage-popover {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    left: 20px;
+    width: 450px;
+    max-width: calc(100vw - 40px);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--shadow-lg);
+    z-index: 170;
+    overflow: hidden;
+  }
+  .storage-popover-header {
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .storage-popover-header h4 {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .storage-popover-body {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .storage-item-card {
+    background: var(--bg);
+    border: 1px solid #e4eaf3;
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .storage-item-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .storage-item-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .storage-active-tag {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--success-bg);
+    color: var(--success);
     white-space: nowrap;
   }
-  .storage-label svg { color: var(--primary); flex-shrink: 0; }
+  .storage-item-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    word-break: break-all;
+  }
+  .storage-item-stats {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+  .storage-item-stats strong { color: var(--text); }
+  .storage-popover-footer {
+    padding: 10px 16px;
+    background: #f3f7fd;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .storage-popover-footer strong { color: var(--text); }
   .storage-track-wrap {
     flex: 1;
     min-width: 140px;
@@ -1312,27 +1425,41 @@
     </aside>
   </div>
 
-  <!-- Storage Capacity Progress Bar -->
-  <footer class="storage-bar" id="storage-bar">
-    <div class="storage-label">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
-      </svg>
-      <span id="storage-plan-label">Storage</span>
-    </div>
-    <div class="storage-track-wrap">
-      <div class="storage-track">
-        <div class="storage-fill" id="storage-fill"></div>
+  <!-- Storage Capacity Progress Bar + Drop-Up Details -->
+  <div class="storage-bar-wrap" id="storage-bar-wrap">
+    <div class="storage-popover hidden" id="storage-popover">
+      <div class="storage-popover-header">
+        <h4>Storage Capacity Details</h4>
+        <button class="btn btn-ghost" id="storage-popover-close" type="button" style="padding:2px 8px">&times;</button>
       </div>
-      <span class="storage-pct" id="storage-pct">0%</span>
+      <div class="storage-popover-body" id="storage-popover-body"></div>
+      <div class="storage-popover-footer" id="storage-popover-footer"></div>
     </div>
-    <div class="storage-stats">
-      <span class="storage-stat">Used: <strong id="storage-used">—</strong></span>
-      <span class="storage-stat storage-stat-free">Free: <strong id="storage-free">—</strong></span>
-      <span class="storage-stat">Total: <strong id="storage-total">—</strong></span>
-      <span class="storage-stat-counts" id="storage-counts"></span>
-    </div>
-  </footer>
+
+    <footer class="storage-bar" id="storage-bar">
+      <button class="storage-toggle-btn" id="storage-toggle-btn" type="button" title="Click to view all storages capacity details">
+        <svg class="cloud-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
+        </svg>
+        <span id="storage-plan-label">Storage</span>
+        <svg class="storage-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+          <polyline points="18 15 12 9 6 15"></polyline>
+        </svg>
+      </button>
+      <div class="storage-track-wrap">
+        <div class="storage-track">
+          <div class="storage-fill" id="storage-fill"></div>
+        </div>
+        <span class="storage-pct" id="storage-pct">0%</span>
+      </div>
+      <div class="storage-stats">
+        <span class="storage-stat">Used: <strong id="storage-used">—</strong></span>
+        <span class="storage-stat storage-stat-free">Free: <strong id="storage-free">—</strong></span>
+        <span class="storage-stat">Total: <strong id="storage-total">—</strong></span>
+        <span class="storage-stat-counts" id="storage-counts"></span>
+      </div>
+    </footer>
+  </div>
 </div>
 
 <!-- ==================== MODALS ==================== -->
@@ -1887,11 +2014,97 @@
     loadCurrentView();
   };
 
-  // ---------- Storage Capacity Bar ----------
+  // ---------- Storage Capacity Bar + Drop-Up Popover ----------
+  let lastStorageUsage = null;
+
+  function formatBytesJS(bytes) {
+    const b = Number(bytes) || 0;
+    const KB = 1024, MB = KB * 1024, GB = MB * 1024;
+    if (b >= GB) return `${(b / GB).toFixed(2)} GB`;
+    if (b >= MB) return `${(b / MB).toFixed(2)} MB`;
+    if (b >= KB) return `${(b / KB).toFixed(1)} KB`;
+    return `${b} B`;
+  }
+
+  function closeStoragePopover() {
+    $("storage-popover").classList.add("hidden");
+    $("storage-toggle-btn").classList.remove("open");
+  }
+
+  function renderStoragePopover(u) {
+    const body = $("storage-popover-body");
+    const footer = $("storage-popover-footer");
+    const list = (u && Array.isArray(u.storages) && u.storages.length) ? u.storages : [];
+
+    if (!list.length) {
+      body.innerHTML = `<div style="font-size:13px;color:var(--text-muted);text-align:center;padding:12px">No storage details available.</div>`;
+      footer.innerHTML = "";
+      return;
+    }
+
+    body.innerHTML = list.map((s) => {
+      const pct = Math.max(0, Math.min(100, Number(s.percent) || 0));
+      const visualPct = s.used_bytes > 0 ? Math.max(pct, 1.5) : 0;
+      const cls = pct >= 90 ? "danger" : (pct >= 75 ? "warn" : "");
+      const pctTxt = pct < 1 && s.used_bytes > 0 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+      return `
+        <div class="storage-item-card">
+          <div class="storage-item-head">
+            <span class="storage-item-title" dir="auto">${esc(s.name)}</span>
+            ${s.is_active ? `<span class="storage-active-tag">Active Upload</span>` : ""}
+          </div>
+          ${s.subtitle ? `<div class="storage-item-sub" dir="auto">${esc(s.subtitle)}</div>` : ""}
+          <div style="display:flex;align-items:center;gap:10px">
+            <div class="storage-track" style="flex:1">
+              <div class="storage-fill ${cls}" style="width:${visualPct}%"></div>
+            </div>
+            <span class="storage-pct ${cls}" style="text-align:right">${pctTxt}</span>
+          </div>
+          <div class="storage-item-stats">
+            <span>Used: <strong>${esc(s.used_human)}</strong></span>
+            <span>Free: <strong style="color:var(--success)">${esc(s.free_human)}</strong></span>
+            <span>Total: <strong>${esc(s.limit_human)}</strong></span>
+            <span>Files: <strong>${s.file_count}</strong></span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const totalUsed = list.reduce((acc, s) => acc + (Number(s.used_bytes) || 0), 0);
+    const totalLimit = list.reduce((acc, s) => acc + (Number(s.limit_bytes) || 0), 0);
+    const totalFree = Math.max(0, totalLimit - totalUsed);
+    footer.innerHTML = `
+      <span>Combined (${list.length} storage${list.length > 1 ? "s" : ""})</span>
+      <span>Used <strong>${formatBytesJS(totalUsed)}</strong> &bull; Free <strong style="color:var(--success)">${formatBytesJS(totalFree)}</strong> &bull; Total <strong>${formatBytesJS(totalLimit)}</strong></span>
+    `;
+  }
+
+  $("storage-toggle-btn").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("storage-popover");
+    const isHidden = pop.classList.contains("hidden");
+    if (isHidden) {
+      if (lastStorageUsage) renderStoragePopover(lastStorageUsage);
+      pop.classList.remove("hidden");
+      $("storage-toggle-btn").classList.add("open");
+      loadStorageUsage();
+    } else {
+      closeStoragePopover();
+    }
+  };
+
+  $("storage-popover-close").onclick = closeStoragePopover;
+
+  document.addEventListener("click", (e) => {
+    const wrap = $("storage-bar-wrap");
+    if (wrap && !wrap.contains(e.target)) closeStoragePopover();
+  });
+
   async function loadStorageUsage() {
     if (!state.token) return;
     try {
       const u = await api("/api/storage/usage");
+      lastStorageUsage = u;
       $("storage-plan-label").textContent = u.plan_label || "Storage";
       $("storage-used").textContent = u.used_human || "0 B";
       $("storage-free").textContent = u.free_human || "—";
@@ -1914,6 +2127,10 @@
         pctEl.classList.add("warn");
       }
       pctEl.textContent = pct < 1 && u.used_bytes > 0 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+
+      if (!$("storage-popover").classList.contains("hidden")) {
+        renderStoragePopover(u);
+      }
     } catch {}
   }
 
@@ -3241,6 +3458,11 @@
         e.preventDefault();
         closeDropdown();
         searchInput.blur();
+        return;
+      }
+      if (!$("storage-popover").classList.contains("hidden")) {
+        e.preventDefault();
+        closeStoragePopover();
         return;
       }
       if (!$("meta-drawer").classList.contains("hidden")) {

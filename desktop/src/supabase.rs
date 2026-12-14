@@ -18,9 +18,9 @@ use crate::metadata::ActivityEvent;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{normalize_text, score_candidate, RecentSearchEntry, SearchSuggestion};
 use crate::storage::{
-    build_storage_usage, format_size, hash_file, snapshot_folder, validate_folder_name,
-    DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderItem, FolderUploadInspection,
-    FolderUploadResult, ItemMetadata, StorageUsage,
+    build_storage_usage, format_size, hash_file, make_storage_breakdown, snapshot_folder,
+    validate_folder_name, DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderItem,
+    FolderUploadInspection, FolderUploadResult, ItemMetadata, StorageBreakdown, StorageUsage,
 };
 
 #[derive(Debug, Clone)]
@@ -1072,7 +1072,33 @@ impl SupabaseBackend {
         let folders = self.fetch_all_folders(token)?;
         let files = self.fetch_all_files(token)?;
 
-        if self.config.storage_provider == "gdrive" {
+        let mut sb_used_bytes: u64 = 0;
+        let mut sb_file_count: usize = 0;
+        let mut gd_file_count: usize = 0;
+        for f in &files {
+            if f.storage_key.starts_with("gdrive:") {
+                gd_file_count += 1;
+            } else {
+                sb_file_count += 1;
+                sb_used_bytes += f.size_bytes.max(0) as u64;
+            }
+        }
+
+        let sb_active = self.config.storage_provider != "gdrive";
+        let sb_breakdown = make_storage_breakdown(
+            "supabase",
+            format!("Supabase Storage ({})", self.config.bucket),
+            format!("Bucket: {}", self.config.bucket),
+            sb_active,
+            sb_used_bytes,
+            self.config.storage_limit_bytes,
+            sb_file_count,
+        );
+
+        let mut storages: Vec<StorageBreakdown> = Vec::new();
+        let mut gdrive_primary: Option<(u64, u64, String)> = None;
+
+        if self.config.storage_provider == "gdrive" || gd_file_count > 0 {
             if let Ok(resp) = self
                 .http
                 .post(self.gdrive_proxy_url())
@@ -1116,25 +1142,52 @@ impl SupabaseBackend {
                         } else {
                             "Google Drive Storage".into()
                         };
-                        return Ok(build_storage_usage(
+                        let subtitle = if !info.account_name.is_empty()
+                            && !info.account_email.is_empty()
+                        {
+                            format!("{} <{}>", info.account_name, info.account_email)
+                        } else if !info.account_email.is_empty() {
+                            info.account_email.clone()
+                        } else {
+                            "Connected Google Drive".into()
+                        };
+                        storages.push(make_storage_breakdown(
+                            "gdrive",
+                            plan_label.clone(),
+                            subtitle,
+                            !sb_active,
                             used,
                             limit,
-                            files.len(),
-                            folders.len(),
-                            plan_label,
+                            gd_file_count,
                         ));
+                        if !sb_active {
+                            gdrive_primary = Some((used, limit, plan_label));
+                        }
                     }
                 }
             }
         }
 
-        let used_bytes: u64 = files.iter().map(|f| f.size_bytes.max(0) as u64).sum();
+        storages.push(sb_breakdown);
+
+        if let Some((used, limit, plan_label)) = gdrive_primary {
+            return Ok(build_storage_usage(
+                used,
+                limit,
+                files.len(),
+                folders.len(),
+                plan_label,
+                storages,
+            ));
+        }
+
         Ok(build_storage_usage(
-            used_bytes,
+            sb_used_bytes,
             self.config.storage_limit_bytes,
             files.len(),
             folders.len(),
             "Supabase Storage".into(),
+            storages,
         ))
     }
 

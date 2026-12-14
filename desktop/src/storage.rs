@@ -120,6 +120,22 @@ pub struct DeleteResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageBreakdown {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub is_active: bool,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub limit_bytes: u64,
+    pub used_human: String,
+    pub free_human: String,
+    pub limit_human: String,
+    pub percent: f64,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageUsage {
     pub used_bytes: u64,
     pub free_bytes: u64,
@@ -131,6 +147,36 @@ pub struct StorageUsage {
     pub total_files: usize,
     pub total_folders: usize,
     pub plan_label: String,
+    pub storages: Vec<StorageBreakdown>,
+}
+
+pub fn make_storage_breakdown(
+    id: impl Into<String>,
+    name: impl Into<String>,
+    subtitle: impl Into<String>,
+    is_active: bool,
+    used_bytes: u64,
+    limit_bytes: u64,
+    file_count: usize,
+) -> StorageBreakdown {
+    let safe_limit = limit_bytes.max(1);
+    let free_bytes = safe_limit.saturating_sub(used_bytes);
+    let pct = ((used_bytes as f64 / safe_limit as f64) * 100.0).min(100.0);
+    let percent = (pct * 100.0).round() / 100.0;
+    StorageBreakdown {
+        id: id.into(),
+        name: name.into(),
+        subtitle: subtitle.into(),
+        is_active,
+        used_bytes,
+        free_bytes,
+        limit_bytes: safe_limit,
+        used_human: format_size(used_bytes),
+        free_human: format_size(free_bytes),
+        limit_human: format_size(safe_limit),
+        percent,
+        file_count,
+    }
 }
 
 pub fn build_storage_usage(
@@ -139,6 +185,7 @@ pub fn build_storage_usage(
     total_files: usize,
     total_folders: usize,
     plan_label: String,
+    storages: Vec<StorageBreakdown>,
 ) -> StorageUsage {
     let safe_limit = limit_bytes.max(1);
     let free_bytes = safe_limit.saturating_sub(used_bytes);
@@ -155,6 +202,7 @@ pub fn build_storage_usage(
         total_files,
         total_folders,
         plan_label,
+        storages,
     }
 }
 
@@ -163,12 +211,22 @@ pub fn get_local_storage_usage(data_dir: &Path, limit_bytes: u64) -> Result<Stor
     let total_folders = folders.len();
     let total_files: usize = folders.iter().map(|f| f.file_count).sum();
     let used_bytes: u64 = folders.iter().map(|f| f.total_size_bytes).sum();
+    let local_item = make_storage_breakdown(
+        "local",
+        "Local Storage",
+        data_dir.to_string_lossy().to_string(),
+        true,
+        used_bytes,
+        limit_bytes,
+        total_files,
+    );
     Ok(build_storage_usage(
         used_bytes,
         limit_bytes,
         total_files,
         total_folders,
         "Local Storage".into(),
+        vec![local_item],
     ))
 }
 
