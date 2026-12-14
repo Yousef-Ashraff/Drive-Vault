@@ -48,6 +48,7 @@ struct GDriveAccountInfo {
     used_bytes: u64,
     limit_bytes: u64,
     free_bytes: u64,
+    removable: bool,
     ok: bool,
 }
 
@@ -868,6 +869,7 @@ impl SupabaseBackend {
             .and_then(|x| x.as_u64())
             .unwrap_or_else(|| limit_bytes.saturating_sub(used_bytes));
         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+        let removable = v.get("removable").and_then(|x| x.as_bool()).unwrap_or(false);
         GDriveAccountInfo {
             id: if id.is_empty() { "1".into() } else { id },
             label: if !root_folder_name.is_empty() {
@@ -893,6 +895,7 @@ impl SupabaseBackend {
             used_bytes,
             limit_bytes,
             free_bytes,
+            removable,
             ok,
         }
     }
@@ -1499,7 +1502,7 @@ impl SupabaseBackend {
                     "Connected Google Drive".into()
                 };
                 let is_active = !sb_active && acc.free_bytes > SAFETY_BUFFER_BYTES;
-                storages.push(make_storage_breakdown(
+                let mut bd = make_storage_breakdown(
                     format!("gdrive:{}", acc.id),
                     name,
                     subtitle,
@@ -1507,7 +1510,9 @@ impl SupabaseBackend {
                     acc.used_bytes,
                     acc.limit_bytes,
                     file_count,
-                ));
+                );
+                bd.removable = acc.removable;
+                storages.push(bd);
             }
         }
 
@@ -1537,6 +1542,68 @@ impl SupabaseBackend {
             "Supabase Storage".into(),
             storages,
         ))
+    }
+
+    // ---------- Admin Storage Management ----------
+    pub fn get_admin_storage_status(&self, token: &str) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "action": "admin-status" }))
+            .send()
+            .map_err(|e| format!("Network error checking admin status: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response from storage service: {e}"))
+    }
+
+    pub fn admin_add_gdrive(&self, token: &str, payload: &Value) -> Result<Value, String> {
+        let mut body = payload.as_object().cloned().unwrap_or_default();
+        body.insert("action".into(), Value::String("admin-add-drive".into()));
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&Value::Object(body))
+            .send()
+            .map_err(|e| format!("Network error adding Google Drive: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        self.gdrive_accounts.lock().unwrap().clear();
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response from storage service: {e}"))
+    }
+
+    pub fn admin_remove_gdrive(&self, token: &str, account_id: &str) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "admin-remove-drive",
+                "account_id": account_id.trim()
+            }))
+            .send()
+            .map_err(|e| format!("Network error removing Google Drive: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        self.gdrive_accounts.lock().unwrap().clear();
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response from storage service: {e}"))
     }
 
     // ---------- Public Drive API ----------

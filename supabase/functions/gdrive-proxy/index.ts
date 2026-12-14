@@ -1,33 +1,10 @@
 // Supabase Edge Function: gdrive-proxy
 // Securely bridges authenticated Drive Vault users to ONE OR MULTIPLE Google Drive
-// accounts using OAuth Refresh Tokens stored ONLY in Supabase Edge Function Secrets.
-//
-// Single-account setup (backward compatible — automatically loaded as Account "1"):
-//   GDRIVE_CLIENT_ID
-//   GDRIVE_CLIENT_SECRET
-//   GDRIVE_REFRESH_TOKEN
-//   GDRIVE_ROOT_FOLDER_ID
-//
-// Multi-account setup (optional — add as many 15 GB Google Drive accounts as you want):
-//   GDRIVE_ACCOUNTS = JSON array, e.g.:
-//   [
-//     {
-//       "id": "1",
-//       "label": "Drive #1",
-//       "client_id": "...",
-//       "client_secret": "...",
-//       "refresh_token": "1//...",
-//       "root_folder_id": "..."
-//     },
-//     {
-//       "id": "2",
-//       "label": "Drive #2",
-//       "client_id": "...",
-//       "client_secret": "...",
-//       "refresh_token": "1//...",
-//       "root_folder_id": "..."
-//     }
-//   ]
+// accounts. Supports:
+//   - Account #1 from env secrets (GDRIVE_CLIENT_ID / SECRET / REFRESH_TOKEN / ROOT_FOLDER_ID)
+//   - Additional accounts from GDRIVE_ACCOUNTS JSON env secret
+//   - Dynamic admin-added accounts stored in private `public.storage_accounts` table
+//     (RLS enabled with zero public policies; accessed only via SUPABASE_SERVICE_ROLE_KEY)
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -44,6 +21,14 @@ interface DriveAccountConfig {
   client_secret: string;
   refresh_token: string;
   root_folder_id: string;
+  removable: boolean;
+}
+
+interface VerifiedUser {
+  id: string;
+  email: string;
+  username: string;
+  is_admin: boolean;
 }
 
 function cleanFolderId(raw: string): string {
@@ -55,10 +40,71 @@ function cleanFolderId(raw: string): string {
     .trim();
 }
 
-function loadDriveAccounts(): DriveAccountConfig[] {
+function jsonResp(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function getServiceHeaders(): { url: string; headers: Record<string, string> } | null {
+  const url = (Deno.env.get("SUPABASE_URL") ?? "").trim().replace(/\/+$/, "");
+  const serviceKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
+  if (!url || !serviceKey) return null;
+  return {
+    url,
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      "Content-Type": "application/json",
+    },
+  };
+}
+
+async function verifySupabaseUser(authHeader: string | null): Promise<VerifiedUser | null> {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").trim().replace(/\/+$/, "");
+  const anonKey = (Deno.env.get("SUPABASE_ANON_KEY") ?? "").trim();
+  if (!supabaseUrl || !anonKey) return null;
+
+  const resp = await fetch(`${supabaseUrl}/auth/v1/user`, {
+    headers: {
+      apikey: anonKey,
+      Authorization: authHeader,
+    },
+  });
+  if (!resp.ok) return null;
+  const userData = await resp.json().catch(() => null);
+  if (!userData || !userData.id) return null;
+
+  const userId = String(userData.id);
+  const email = String(userData.email || "");
+  let username = String(userData.user_metadata?.username || email.split("@")[0] || "user");
+  let isAdmin = false;
+
+  const svc = getServiceHeaders();
+  if (svc) {
+    const pResp = await fetch(
+      `${svc.url}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=username,is_admin&limit=1`,
+      { headers: svc.headers },
+    );
+    if (pResp.ok) {
+      const rows = await pResp.json().catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0) {
+        if (rows[0].username) username = String(rows[0].username);
+        isAdmin = Boolean(rows[0].is_admin);
+      }
+    }
+  }
+
+  return { id: userId, email, username, is_admin: isAdmin };
+}
+
+async function loadDriveAccounts(): Promise<DriveAccountConfig[]> {
   const accounts: DriveAccountConfig[] = [];
   const seenIds = new Set<string>();
 
+  // 1. Optional GDRIVE_ACCOUNTS JSON env secret
   const multiRaw = (Deno.env.get("GDRIVE_ACCOUNTS") ?? "").trim();
   if (multiRaw) {
     try {
@@ -81,21 +127,23 @@ function loadDriveAccounts(): DriveAccountConfig[] {
               client_secret,
               refresh_token,
               root_folder_id,
+              removable: false,
             });
           }
         }
       }
     } catch {
-      // Ignore malformed JSON; fall through to legacy single-account secrets
+      // Ignore malformed JSON
     }
   }
 
-  // Backward-compatible single-account secrets -> Account "1"
+  // 2. Legacy single-account env secrets -> Account "1"
   const cId = (Deno.env.get("GDRIVE_CLIENT_ID") ?? "").trim();
   const cSec = (Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim();
   const rTok = (Deno.env.get("GDRIVE_REFRESH_TOKEN") ?? "").trim();
   const rootId = cleanFolderId(Deno.env.get("GDRIVE_ROOT_FOLDER_ID") ?? "");
   if (cId && cSec && rTok && !seenIds.has("1")) {
+    seenIds.add("1");
     accounts.unshift({
       id: "1",
       label: "Google Drive #1",
@@ -103,7 +151,46 @@ function loadDriveAccounts(): DriveAccountConfig[] {
       client_secret: cSec,
       refresh_token: rTok,
       root_folder_id: rootId,
+      removable: false,
     });
+  }
+
+  // 3. Dynamic admin-added accounts from private public.storage_accounts table
+  const svc = getServiceHeaders();
+  if (svc) {
+    try {
+      const dbResp = await fetch(
+        `${svc.url}/rest/v1/storage_accounts?select=id,label,client_id,client_secret,refresh_token,root_folder_id&order=created_at.asc`,
+        { headers: svc.headers },
+      );
+      if (dbResp.ok) {
+        const rows = await dbResp.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const id = String(row.id || "").trim();
+            const client_id = String(row.client_id || "").trim();
+            const client_secret = String(row.client_secret || "").trim();
+            const refresh_token = String(row.refresh_token || "").trim();
+            const root_folder_id = cleanFolderId(String(row.root_folder_id || ""));
+            const label = String(row.label || `Google Drive #${id}`).trim();
+            if (id && client_id && client_secret && refresh_token && !seenIds.has(id)) {
+              seenIds.add(id);
+              accounts.push({
+                id,
+                label,
+                client_id,
+                client_secret,
+                refresh_token,
+                root_folder_id,
+                removable: true,
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if storage_accounts table doesn't exist yet
+    }
   }
 
   return accounts;
@@ -117,28 +204,6 @@ function findAccount(
   const wanted = (accountId ?? "").trim();
   if (!wanted) return accounts[0];
   return accounts.find((a) => a.id === wanted) ?? null;
-}
-
-function jsonResp(status: number, body: Record<string, unknown>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
-  });
-}
-
-async function verifySupabaseUser(authHeader: string | null): Promise<boolean> {
-  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
-  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-  if (!supabaseUrl || !anonKey) return false;
-
-  const resp = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    headers: {
-      apikey: anonKey,
-      Authorization: authHeader,
-    },
-  });
-  return resp.ok;
 }
 
 async function getGoogleAccessToken(account: DriveAccountConfig): Promise<string> {
@@ -158,7 +223,7 @@ async function getGoogleAccessToken(account: DriveAccountConfig): Promise<string
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.access_token) {
     throw new Error(
-      `Google OAuth token refresh failed (${resp.status}): ${data.error_description || data.error || "unknown error"}`,
+      `Google OAuth token refresh failed (${resp.status}): ${data.error_description || data.error || "invalid refresh token or client credentials"}`,
     );
   }
   return data.access_token as string;
@@ -198,7 +263,7 @@ async function folderHasChildren(accessToken: string, folderId: string): Promise
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (!resp.ok) return true; // Conservative: assume non-empty if check fails
+  if (!resp.ok) return true;
   const data = await resp.json().catch(() => ({}));
   const files = Array.isArray(data.files) ? data.files : [];
   return files.length > 0;
@@ -259,7 +324,7 @@ async function ensureFolderPath(
   return currentParent;
 }
 
-async function fetchAccountQuota(account: DriveAccountConfig) {
+async function fetchAccountQuota(account: DriveAccountConfig, verifyRootFolder = false) {
   try {
     const accessToken = await getGoogleAccessToken(account);
     const aboutResp = await fetch(
@@ -279,6 +344,7 @@ async function fetchAccountQuota(account: DriveAccountConfig) {
         used_bytes: 0,
         limit_bytes: 0,
         free_bytes: 0,
+        removable: account.removable,
         ok: false,
         error: `Google Drive quota check failed (${aboutResp.status})`,
       };
@@ -287,14 +353,58 @@ async function fetchAccountQuota(account: DriveAccountConfig) {
     let rootFolderName = "";
     if (account.root_folder_id) {
       const folderResp = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(account.root_folder_id)}?fields=id,name`,
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(account.root_folder_id)}?fields=id,name,mimeType,trashed`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
         },
       );
       if (folderResp.ok) {
         const folderData = await folderResp.json().catch(() => ({}));
+        if (verifyRootFolder && folderData.mimeType !== FOLDER_MIME) {
+          return {
+            id: account.id,
+            label: account.label,
+            root_folder_name: "",
+            account_name: "",
+            account_email: "",
+            used_bytes: 0,
+            limit_bytes: 0,
+            free_bytes: 0,
+            removable: account.removable,
+            ok: false,
+            error: "The provided Folder ID is not a Google Drive folder.",
+          };
+        }
+        if (verifyRootFolder && folderData.trashed) {
+          return {
+            id: account.id,
+            label: account.label,
+            root_folder_name: "",
+            account_name: "",
+            account_email: "",
+            used_bytes: 0,
+            limit_bytes: 0,
+            free_bytes: 0,
+            removable: account.removable,
+            ok: false,
+            error: "The provided Google Drive folder is in Trash.",
+          };
+        }
         rootFolderName = String(folderData.name || "");
+      } else if (verifyRootFolder) {
+        return {
+          id: account.id,
+          label: account.label,
+          root_folder_name: "",
+          account_name: "",
+          account_email: "",
+          used_bytes: 0,
+          limit_bytes: 0,
+          free_bytes: 0,
+          removable: account.removable,
+          ok: false,
+          error: `Folder ID '${account.root_folder_id}' was not found in this Google Drive account (HTTP ${folderResp.status}). Make sure you created the folder in the same Gmail account that generated the Refresh Token.`,
+        };
       }
     }
 
@@ -313,6 +423,7 @@ async function fetchAccountQuota(account: DriveAccountConfig) {
       used_bytes: usedBytes,
       limit_bytes: limitBytes,
       free_bytes: freeBytes,
+      removable: account.removable,
       ok: true,
       error: null,
     };
@@ -326,6 +437,7 @@ async function fetchAccountQuota(account: DriveAccountConfig) {
       used_bytes: 0,
       limit_bytes: 0,
       free_bytes: 0,
+      removable: account.removable,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
@@ -342,8 +454,8 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const isAuthed = await verifySupabaseUser(req.headers.get("Authorization"));
-    if (!isAuthed) {
+    const user = await verifySupabaseUser(req.headers.get("Authorization"));
+    if (!user) {
       return jsonResp(401, { error: "Unauthorized. Please sign in to Drive Vault." });
     }
 
@@ -352,20 +464,153 @@ Deno.serve(async (req: Request) => {
       return jsonResp(400, { error: "Missing 'action' in JSON body." });
     }
 
-    const accounts = loadDriveAccounts();
-    if (!accounts.length) {
-      return jsonResp(500, {
-        error: "No Google Drive accounts configured in Supabase Edge Function Secrets.",
+    // Admin status check (returns whether caller is admin + safe public Client ID)
+    if (payload.action === "admin-status") {
+      const defaultClientId = (Deno.env.get("GDRIVE_CLIENT_ID") ?? "").trim();
+      const hasDefaultSecret = Boolean((Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim());
+      return jsonResp(200, {
+        is_admin: user.is_admin,
+        has_default_oauth: Boolean(defaultClientId && hasDefaultSecret),
+        default_client_id: user.is_admin ? defaultClientId : "",
       });
     }
 
-    // 1. List live quotas & names for ALL configured Google Drive accounts
+    // Admin: verify & add a new Google Drive storage account
+    if (payload.action === "admin-add-drive") {
+      if (!user.is_admin) {
+        return jsonResp(403, { error: "Admin permission required to add storage accounts." });
+      }
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+
+      const useDefaultOAuth = payload.use_default_oauth !== false;
+      const clientId = useDefaultOAuth
+        ? (Deno.env.get("GDRIVE_CLIENT_ID") ?? "").trim()
+        : String(payload.client_id || "").trim();
+      const clientSecret = useDefaultOAuth
+        ? (Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim()
+        : String(payload.client_secret || "").trim();
+      const refreshToken = String(payload.refresh_token || "").trim();
+      const rootFolderId = cleanFolderId(String(payload.root_folder_id || ""));
+      const rawLabel = String(payload.label || "").trim();
+
+      if (!clientId || !clientSecret) {
+        return jsonResp(400, { error: "Google OAuth Client ID and Client Secret are required." });
+      }
+      if (!refreshToken) {
+        return jsonResp(400, { error: "Please paste the Google OAuth Refresh Token (starts with 1//...)." });
+      }
+      if (!rootFolderId) {
+        return jsonResp(400, { error: "Please enter the Google Drive Folder ID (or paste the folder URL)." });
+      }
+
+      const existing = await loadDriveAccounts();
+      // Compute next numeric ID ("2", "3", ...)
+      let maxNum = 1;
+      for (const acc of existing) {
+        const n = parseInt(acc.id, 10);
+        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+      }
+      const nextId = String(maxNum + 1);
+      const label = rawLabel || `Google Drive #${nextId}`;
+
+      const candidate: DriveAccountConfig = {
+        id: nextId,
+        label,
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+        root_folder_id: rootFolderId,
+        removable: true,
+      };
+
+      // Live verification before saving!
+      const check = await fetchAccountQuota(candidate, true);
+      if (!check.ok) {
+        return jsonResp(400, {
+          error: check.error || "Could not connect to Google Drive with the provided credentials.",
+        });
+      }
+
+      const insResp = await fetch(`${svc.url}/rest/v1/storage_accounts`, {
+        method: "POST",
+        headers: { ...svc.headers, Prefer: "return=representation" },
+        body: JSON.stringify({
+          id: nextId,
+          label: check.root_folder_name || label,
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          root_folder_id: rootFolderId,
+          added_by: user.username,
+        }),
+      });
+
+      if (!insResp.ok) {
+        const errText = await insResp.text();
+        return jsonResp(500, { error: `Failed to save storage account: ${errText}` });
+      }
+
+      return jsonResp(200, {
+        account: check,
+        message: `Connected "${check.root_folder_name || label}" (${check.account_email || "Google Drive"}) successfully!`,
+      });
+    }
+
+    // Admin: remove a dynamically added Google Drive storage account
+    if (payload.action === "admin-remove-drive") {
+      if (!user.is_admin) {
+        return jsonResp(403, { error: "Admin permission required to remove storage accounts." });
+      }
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+      const accountId = String(payload.account_id || "").trim();
+      if (!accountId || accountId === "1") {
+        return jsonResp(400, { error: "Primary Google Drive #1 cannot be removed from here." });
+      }
+
+      // Check if any files are still stored on this Drive
+      const prefix = `gdrive:${accountId}:`;
+      const fResp = await fetch(
+        `${svc.url}/rest/v1/files?storage_key=like.${encodeURIComponent(prefix + "*")}&select=id`,
+        { headers: svc.headers },
+      );
+      if (fResp.ok) {
+        const rows = await fResp.json().catch(() => []);
+        if (Array.isArray(rows) && rows.length > 0) {
+          return jsonResp(400, {
+            error: `Cannot remove Google Drive #${accountId} because ${rows.length} file(s) are still stored on it. Delete those files first.`,
+          });
+        }
+      }
+
+      const delResp = await fetch(
+        `${svc.url}/rest/v1/storage_accounts?id=eq.${encodeURIComponent(accountId)}`,
+        { method: "DELETE", headers: svc.headers },
+      );
+      if (!delResp.ok) {
+        const errText = await delResp.text();
+        return jsonResp(500, { error: `Failed to remove storage account: ${errText}` });
+      }
+      return jsonResp(200, { removed: true, message: `Removed Google Drive #${accountId}.` });
+    }
+
+    const accounts = await loadDriveAccounts();
+    if (!accounts.length) {
+      return jsonResp(500, {
+        error: "No Google Drive accounts configured.",
+      });
+    }
+
     if (payload.action === "list-quotas") {
       const results = await Promise.all(accounts.map((acc) => fetchAccountQuota(acc)));
       return jsonResp(200, { accounts: results });
     }
 
-    // Backward-compatible single-account quota / info
     if (payload.action === "quota" || payload.action === "info") {
       const target = findAccount(accounts, payload.account_id);
       if (!target) {
@@ -378,7 +623,6 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, q as unknown as Record<string, unknown>);
     }
 
-    // 2. Create / ensure a folder on a specific account
     if (payload.action === "create-folder") {
       const target = findAccount(accounts, payload.account_id);
       if (!target) {
@@ -393,7 +637,6 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { folder_id: folderId, account_id: target.id });
     }
 
-    // 3. Start a resumable upload session on a specific Google Drive account
     if (payload.action === "create-upload-url") {
       const target = findAccount(accounts, payload.account_id);
       if (!target) {
@@ -443,7 +686,6 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { upload_url: uploadUrl, account_id: target.id });
     }
 
-    // 4. Download file bytes from its specific Google Drive account
     if (payload.action === "download") {
       const target = findAccount(accounts, payload.account_id);
       if (!target) {
@@ -477,7 +719,6 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 5. Delete files across one or multiple accounts
     if (payload.action === "delete") {
       const items: Array<{ account_id?: string; file_id: string }> = Array.isArray(payload.items)
         ? payload.items
@@ -519,8 +760,6 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { deleted });
     }
 
-    // 6. Delete a folder on a specific account (or all accounts when account_id === "*")
-    // Supports only_if_empty: true for safe empty-folder cleanup during migration!
     if (payload.action === "delete-folder") {
       const folderName = String(payload.folder_name || "").trim();
       if (!folderName) {

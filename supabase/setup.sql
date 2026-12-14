@@ -12,6 +12,7 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   username text not null unique,
   email text not null unique,
+  is_admin boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -167,7 +168,26 @@ create policy "profiles_insert_own" on public.profiles
 
 drop policy if exists "profiles_update_own" on public.profiles;
 create policy "profiles_update_own" on public.profiles
-  for update to authenticated using (auth.uid() = id);
+  for update to authenticated
+  using ((select auth.uid()) = id)
+  with check (
+    (select auth.uid()) = id
+    and is_admin = (select p.is_admin from public.profiles p where p.id = (select auth.uid()))
+  );
+
+-- Private server-only table for admin-added Google Drive accounts (Edge Function only)
+create table if not exists public.storage_accounts (
+  id text primary key,
+  label text not null,
+  client_id text not null,
+  client_secret text not null,
+  refresh_token text not null,
+  root_folder_id text not null default '',
+  added_by text not null default 'admin',
+  created_at timestamptz not null default now()
+);
+
+alter table public.storage_accounts enable row level security;
 
 -- Shared Drive Vault tables (authenticated users)
 drop policy if exists "folders_all_auth" on public.folders;

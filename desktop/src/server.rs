@@ -96,6 +96,11 @@ struct DeleteReq {
     path: String,
 }
 
+#[derive(Deserialize)]
+struct RemoveGDriveReq {
+    account_id: String,
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -1146,6 +1151,60 @@ fn handle_request(state: &AppState, mut req: Request) {
                 Err(e) => err_response(400, e),
             },
         },
+
+        (Method::Get, "/api/admin/storage-status") => match state.supabase {
+            Some(ref sb) => match sb.get_admin_storage_status(&tok) {
+                Ok(v) => json_response(200, &v),
+                Err(_) => json_response(
+                    200,
+                    &json!({
+                        "is_admin": false,
+                        "has_default_oauth": false,
+                        "default_client_id": ""
+                    }),
+                ),
+            },
+            None => json_response(
+                200,
+                &json!({
+                    "is_admin": false,
+                    "has_default_oauth": false,
+                    "default_client_id": ""
+                }),
+            ),
+        },
+
+        (Method::Post, "/api/admin/storage/add-gdrive") => {
+            match read_json_body::<Value>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => match sb.admin_add_gdrive(&tok, &body) {
+                        Ok(v) => json_response(200, &v),
+                        Err(e) => err_response(400, e),
+                    },
+                    None => err_response(
+                        400,
+                        "Adding Google Drive storage is only available in Cloud (Supabase) mode.",
+                    ),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/admin/storage/remove-gdrive") => {
+            match read_json_body::<RemoveGDriveReq>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => match sb.admin_remove_gdrive(&tok, &body.account_id) {
+                        Ok(v) => json_response(200, &v),
+                        Err(e) => err_response(400, e),
+                    },
+                    None => err_response(
+                        400,
+                        "Removing Google Drive storage is only available in Cloud (Supabase) mode.",
+                    ),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
 
         (Method::Post, "/api/redo") => match state.undo.pop_redo(&user.id) {
             None => err_response(400, "Nothing to redo."),

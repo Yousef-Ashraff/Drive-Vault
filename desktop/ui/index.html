@@ -637,6 +637,96 @@
     color: var(--text-muted);
   }
   .storage-popover-footer strong { color: var(--text); }
+  .storage-popover-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .admin-add-drive-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 8px;
+    border: 1px solid #c2d7fa;
+    background: var(--surface-active);
+    color: var(--primary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .admin-add-drive-btn:hover {
+    background: #d2e3fc;
+    border-color: var(--primary);
+  }
+  .storage-remove-btn {
+    border: 1px solid #f3c4c0;
+    background: var(--surface);
+    color: var(--danger);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .storage-remove-btn:hover { background: var(--danger-bg); }
+  .admin-guide-box {
+    background: #f4f8ff;
+    border: 1px solid #d2e3fc;
+    border-radius: 12px;
+    padding: 13px 15px;
+    margin-bottom: 14px;
+    font-size: 12.5px;
+    color: var(--text);
+    line-height: 1.55;
+  }
+  .admin-guide-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--primary);
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .admin-guide-steps {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .admin-guide-steps code {
+    background: #e8f0fe;
+    color: #174ea6;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    word-break: break-all;
+  }
+  .admin-copy-row {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed #c2d7fa;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .admin-check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text);
+    margin: 10px 0;
+    cursor: pointer;
+    user-select: none;
+  }
+  .admin-check-row input { width: auto; margin: 0; cursor: pointer; }
   .storage-track-wrap {
     flex: 1;
     min-width: 140px;
@@ -1430,7 +1520,12 @@
     <div class="storage-popover hidden" id="storage-popover">
       <div class="storage-popover-header">
         <h4>Storage Capacity Details</h4>
-        <button class="btn btn-ghost" id="storage-popover-close" type="button" style="padding:2px 8px">&times;</button>
+        <div class="storage-popover-actions">
+          <button class="admin-add-drive-btn hidden" id="btn-admin-add-drive" type="button" title="Admin: Connect another 15 GB Google Drive account">
+            + Add Google Drive
+          </button>
+          <button class="btn btn-ghost" id="storage-popover-close" type="button" style="padding:2px 8px">&times;</button>
+        </div>
       </div>
       <div class="storage-popover-body" id="storage-popover-body"></div>
       <div class="storage-popover-footer" id="storage-popover-footer"></div>
@@ -1519,6 +1614,7 @@
     dropdownOpen: false,
     activeDropdownIdx: -1,
     searchDebounce: null,
+    adminStorage: { is_admin: false, has_default_oauth: false, default_client_id: "" },
   };
 
   function persistSession() {
@@ -1554,6 +1650,7 @@
         $("auth-screen").classList.add("hidden");
         $("app-screen").classList.remove("hidden");
         loadRecentSearches();
+        loadAdminStorageStatus();
         loadCurrentView();
       }
     } catch {
@@ -1988,6 +2085,7 @@
     $("signin-form").reset();
     $("signup-form").reset();
     loadRecentSearches();
+    loadAdminStorageStatus();
     loadCurrentView();
   }
 
@@ -1998,6 +2096,9 @@
     state.selectedMetaPath = null;
     state.selectedItem = null;
     state.kbdIndex = -1;
+    state.adminStorage = { is_admin: false, has_default_oauth: false, default_client_id: "" };
+    const addBtn = $("btn-admin-add-drive");
+    if (addBtn) addBtn.classList.add("hidden");
     persistSession();
     $("app-screen").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
@@ -2016,6 +2117,25 @@
 
   // ---------- Storage Capacity Bar + Drop-Up Popover ----------
   let lastStorageUsage = null;
+
+  async function loadAdminStorageStatus() {
+    if (!state.token) return;
+    try {
+      const st = await api("/api/admin/storage-status");
+      state.adminStorage = {
+        is_admin: Boolean(st && st.is_admin),
+        has_default_oauth: Boolean(st && st.has_default_oauth),
+        default_client_id: String((st && st.default_client_id) || ""),
+      };
+    } catch {
+      state.adminStorage = { is_admin: false, has_default_oauth: false, default_client_id: "" };
+    }
+    const addBtn = $("btn-admin-add-drive");
+    if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
+    if (lastStorageUsage && !$("storage-popover").classList.contains("hidden")) {
+      renderStoragePopover(lastStorageUsage);
+    }
+  }
 
   function formatBytesJS(bytes) {
     const b = Number(bytes) || 0;
@@ -2036,6 +2156,9 @@
     const footer = $("storage-popover-footer");
     const list = (u && Array.isArray(u.storages) && u.storages.length) ? u.storages : [];
 
+    const addBtn = $("btn-admin-add-drive");
+    if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
+
     if (!list.length) {
       body.innerHTML = `<div style="font-size:13px;color:var(--text-muted);text-align:center;padding:12px">No storage details available.</div>`;
       footer.innerHTML = "";
@@ -2047,11 +2170,16 @@
       const visualPct = s.used_bytes > 0 ? Math.max(pct, 1.5) : 0;
       const cls = pct >= 90 ? "danger" : (pct >= 75 ? "warn" : "");
       const pctTxt = pct < 1 && s.used_bytes > 0 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+      const canRemove = state.adminStorage.is_admin && s.removable && String(s.id || "").startsWith("gdrive:");
+      const driveId = canRemove ? String(s.id).slice("gdrive:".length) : "";
       return `
         <div class="storage-item-card">
           <div class="storage-item-head">
             <span class="storage-item-title" dir="auto">${esc(s.name)}</span>
-            ${s.is_active ? `<span class="storage-active-tag">Active Upload</span>` : ""}
+            <div style="display:flex;align-items:center;gap:6px">
+              ${s.is_active ? `<span class="storage-active-tag">Active Upload</span>` : ""}
+              ${canRemove ? `<button class="storage-remove-btn" type="button" data-remove-drive="${esc(driveId)}" data-remove-name="${esc(s.name)}">Remove</button>` : ""}
+            </div>
           </div>
           ${s.subtitle ? `<div class="storage-item-sub" dir="auto">${esc(s.subtitle)}</div>` : ""}
           <div style="display:flex;align-items:center;gap:10px">
@@ -2070,6 +2198,15 @@
       `;
     }).join("");
 
+    body.querySelectorAll("[data-remove-drive]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const driveId = btn.getAttribute("data-remove-drive");
+        const driveName = btn.getAttribute("data-remove-name") || `Google Drive #${driveId}`;
+        confirmRemoveGoogleDrive(driveId, driveName);
+      };
+    });
+
     const totalUsed = list.reduce((acc, s) => acc + (Number(s.used_bytes) || 0), 0);
     const totalLimit = list.reduce((acc, s) => acc + (Number(s.limit_bytes) || 0), 0);
     const totalFree = Math.max(0, totalLimit - totalUsed);
@@ -2078,6 +2215,194 @@
       <span>Used <strong>${formatBytesJS(totalUsed)}</strong> &bull; Free <strong style="color:var(--success)">${formatBytesJS(totalFree)}</strong> &bull; Total <strong>${formatBytesJS(totalLimit)}</strong></span>
     `;
   }
+
+  function confirmRemoveGoogleDrive(accountId, driveName) {
+    closeStoragePopover();
+    openModal({
+      title: "Remove Google Drive Storage",
+      bodyHtml: `
+        <p style="font-size:13.5px;color:var(--text);line-height:1.55">
+          Remove <strong>${esc(driveName)}</strong> from Drive Vault's storage pool?
+        </p>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-top:8px">
+          For safety, Drive Vault only allows removing a Drive if no files are currently stored on it.
+        </p>
+        <div id="remove-drive-err" class="alert-box alert-danger hidden" style="margin-top:10px"></div>
+      `,
+      buttons: [
+        { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+        {
+          label: "Remove Storage",
+          cls: "btn-danger",
+          onClick: async (btn) => {
+            const errEl = $("remove-drive-err");
+            errEl.classList.add("hidden");
+            btn.disabled = true;
+            btn.textContent = "Removing...";
+            try {
+              const res = await api("/api/admin/storage/remove-gdrive", {
+                method: "POST",
+                body: JSON.stringify({ account_id: accountId }),
+              });
+              closeModal();
+              showToast(res.message || "Google Drive storage removed.", "success");
+              await loadStorageUsage();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove("hidden");
+              btn.disabled = false;
+              btn.textContent = "Remove Storage";
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function openAddGoogleDriveModal() {
+    closeStoragePopover();
+    const hasDefault = Boolean(state.adminStorage.has_default_oauth);
+    const defaultClientId = state.adminStorage.default_client_id || "";
+    openModal({
+      title: "Add Google Drive Storage (+15 GB)",
+      bodyHtml: `
+        <div class="admin-guide-box">
+          <div class="admin-guide-title">How to connect a new 15 GB Google Drive account (Admin Guide)</div>
+          <ol class="admin-guide-steps">
+            <li>Sign in to the <strong>new Gmail account</strong> on <code>https://drive.google.com</code>, create an empty folder (e.g. <code>DriveVault_Storage_2</code>), open it, and copy its <strong>URL or Folder ID</strong>.</li>
+            <li>Open <code>https://developers.google.com/oauthplayground</code>, click the <strong>⚙️ Settings</strong> gear (top-right), check <strong>Use your own OAuth credentials</strong>, and paste Drive Vault's <strong>OAuth Client ID &amp; Client Secret</strong>.</li>
+            <li>In Step 1, enter scope <code>https://www.googleapis.com/auth/drive</code> &rarr; click <strong>Authorize APIs</strong> &rarr; sign in with the <strong>new Gmail</strong> (click <em>Advanced &rarr; Go to Drive Vault &rarr; Continue &rarr; Allow</em>).</li>
+            <li>In Step 2, click <strong>Exchange authorization code for tokens</strong> and copy the <strong>Refresh token</strong> (starts with <code>1//...</code>), then paste both below.</li>
+          </ol>
+          ${defaultClientId ? `
+            <div class="admin-copy-row">
+              <span style="font-size:11.5px;color:var(--text-muted)">Drive Vault Client ID: <code>${esc(defaultClientId)}</code></span>
+              <button class="btn btn-secondary" id="btn-copy-client-id" type="button" style="padding:3px 9px;font-size:11.5px">Copy Client ID</button>
+            </div>
+          ` : ""}
+        </div>
+
+        <div class="form-group">
+          <label for="gd-label">Storage Label <span style="font-weight:400;color:var(--text-muted)">(optional — defaults to the Google Drive folder name)</span></label>
+          <input id="gd-label" type="text" placeholder="e.g. Drive #2 — Archive" />
+        </div>
+
+        <div class="form-group">
+          <label for="gd-folder-id">Google Drive Folder URL or Folder ID *</label>
+          <input id="gd-folder-id" type="text" placeholder="Paste full folder link or ID (e.g. https://drive.google.com/drive/folders/...)" />
+        </div>
+
+        <div class="form-group">
+          <label for="gd-refresh-token">OAuth Refresh Token *</label>
+          <input id="gd-refresh-token" type="password" placeholder="1//03..." autocomplete="off" />
+        </div>
+
+        <label class="admin-check-row">
+          <input id="gd-use-default-oauth" type="checkbox" ${hasDefault ? "checked" : ""} />
+          <span>Reuse Drive Vault's existing Google Client ID &amp; Secret (recommended)</span>
+        </label>
+
+        <div id="gd-custom-oauth" class="${hasDefault ? "hidden" : ""}">
+          <div class="form-group">
+            <label for="gd-client-id">Custom OAuth Client ID *</label>
+            <input id="gd-client-id" type="text" placeholder="...apps.googleusercontent.com" />
+          </div>
+          <div class="form-group">
+            <label for="gd-client-secret">Custom OAuth Client Secret *</label>
+            <input id="gd-client-secret" type="password" placeholder="GOCSPX-..." autocomplete="off" />
+          </div>
+        </div>
+
+        <div id="add-drive-err" class="alert-box alert-danger hidden" style="margin-top:8px"></div>
+      `,
+      buttons: [
+        { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+        {
+          label: "Verify & Add Storage",
+          cls: "btn-primary",
+          onClick: async (btn) => {
+            const errEl = $("add-drive-err");
+            errEl.classList.add("hidden");
+            const label = $("gd-label").value.trim();
+            const root_folder_id = $("gd-folder-id").value.trim();
+            const refresh_token = $("gd-refresh-token").value.trim();
+            const use_default_oauth = $("gd-use-default-oauth").checked;
+            const client_id = $("gd-client-id").value.trim();
+            const client_secret = $("gd-client-secret").value.trim();
+
+            if (!root_folder_id) {
+              errEl.textContent = "Please paste the Google Drive Folder URL or Folder ID.";
+              errEl.classList.remove("hidden");
+              return;
+            }
+            if (!refresh_token) {
+              errEl.textContent = "Please paste the Google OAuth Refresh Token (starts with 1//...).";
+              errEl.classList.remove("hidden");
+              return;
+            }
+            if (!use_default_oauth && (!client_id || !client_secret)) {
+              errEl.textContent = "Please enter both the Custom OAuth Client ID and Client Secret.";
+              errEl.classList.remove("hidden");
+              return;
+            }
+
+            btn.disabled = true;
+            btn.textContent = "Verifying with Google Drive...";
+            try {
+              const res = await api("/api/admin/storage/add-gdrive", {
+                method: "POST",
+                body: JSON.stringify({
+                  label,
+                  root_folder_id,
+                  refresh_token,
+                  use_default_oauth,
+                  client_id,
+                  client_secret,
+                }),
+              });
+              closeModal();
+              showToast(res.message || "New Google Drive storage connected!", "success");
+              await loadStorageUsage();
+              if (lastStorageUsage) {
+                renderStoragePopover(lastStorageUsage);
+                $("storage-popover").classList.remove("hidden");
+                $("storage-toggle-btn").classList.add("open");
+              }
+            } catch (err) {
+              errEl.textContent = err.message || "Failed to connect Google Drive.";
+              errEl.classList.remove("hidden");
+              btn.disabled = false;
+              btn.textContent = "Verify & Add Storage";
+            }
+          },
+        },
+      ],
+    });
+
+    const useDefChk = $("gd-use-default-oauth");
+    if (useDefChk) {
+      useDefChk.onchange = () => {
+        $("gd-custom-oauth").classList.toggle("hidden", useDefChk.checked);
+      };
+    }
+    const copyBtn = $("btn-copy-client-id");
+    if (copyBtn && defaultClientId) {
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(defaultClientId);
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => { copyBtn.textContent = "Copy Client ID"; }, 1600);
+        } catch {
+          showToast("Could not copy automatically — select and press Ctrl+C.", "warn");
+        }
+      };
+    }
+  }
+
+  $("btn-admin-add-drive").onclick = (e) => {
+    e.stopPropagation();
+    openAddGoogleDriveModal();
+  };
 
   $("storage-toggle-btn").onclick = (e) => {
     e.stopPropagation();
