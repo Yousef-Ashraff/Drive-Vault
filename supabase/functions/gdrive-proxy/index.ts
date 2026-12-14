@@ -303,10 +303,10 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { deleted: Boolean(folderId) });
     }
 
-    // 7. Action: read live Google Drive storage quota (Used / Limit)
-    if (payload.action === "quota") {
+    // 7. Action: read live Google Drive storage quota + Drive folder/account name
+    if (payload.action === "quota" || payload.action === "info") {
       const aboutResp = await fetch(
-        "https://www.googleapis.com/drive/v3/about?fields=storageQuota",
+        "https://www.googleapis.com/drive/v3/about?fields=storageQuota,user(displayName,emailAddress)",
         {
           headers: { Authorization: `Bearer ${accessToken}` },
         },
@@ -317,12 +317,31 @@ Deno.serve(async (req: Request) => {
           error: `Google Drive quota check failed (${aboutResp.status}): ${JSON.stringify(aboutData)}`,
         });
       }
+
+      let rootFolderName = "";
+      if (rootFolderId) {
+        const folderResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rootFolderId)}?fields=id,name`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          },
+        );
+        if (folderResp.ok) {
+          const folderData = await folderResp.json().catch(() => ({}));
+          rootFolderName = String(folderData.name || "");
+        }
+      }
+
       const q = aboutData.storageQuota || {};
+      const u = aboutData.user || {};
       const usedBytes = Number(q.usage || 0);
       const limitBytes = Number(q.limit || 15 * 1024 * 1024 * 1024);
       return jsonResp(200, {
         used_bytes: usedBytes,
         limit_bytes: limitBytes,
+        root_folder_name: rootFolderName,
+        account_name: String(u.displayName || ""),
+        account_email: String(u.emailAddress || ""),
       });
     }
 

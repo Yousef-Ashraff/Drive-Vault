@@ -2293,11 +2293,12 @@
       <div class="meta-section-title">Properties</div>
       <div class="meta-grid">
         <div class="meta-kv"><span class="meta-k">Type</span><span class="meta-v">${isFolder ? "Folder" : (meta.extension ? meta.extension.toUpperCase() + " File" : "File")}</span></div>
+        <div class="meta-kv"><span class="meta-k">Stored In</span><span class="meta-v" dir="auto">${esc(meta.storage_location || "Local Storage")}</span></div>
         <div class="meta-kv"><span class="meta-k">Size</span><span class="meta-v">${esc(meta.size_human)} (${meta.size_bytes.toLocaleString()} bytes)</span></div>
         ${isFolder ? `<div class="meta-kv"><span class="meta-k">Files Inside</span><span class="meta-v">${meta.file_count}</span></div>` : ""}
-        ${meta.parent_folder ? `<div class="meta-kv"><span class="meta-k">Folder Location</span><span class="meta-v" dir="auto">${esc(meta.parent_folder)}</span></div>` : `<div class="meta-kv"><span class="meta-k">Location</span><span class="meta-v">My Drive (Root)</span></div>`}
+        ${meta.parent_folder ? `<div class="meta-kv"><span class="meta-k">Folder Location</span><span class="meta-v" dir="auto">${esc(meta.parent_folder)}</span></div>` : `<div class="meta-kv"><span class="meta-k">Folder Location</span><span class="meta-v">My Drive (Root)</span></div>`}
         ${meta.sha256 ? `<div class="meta-kv"><span class="meta-k">SHA-256 Checksum</span><span class="meta-v mono-hash" title="${esc(meta.sha256)}">${esc(meta.sha256.slice(0, 24))}...</span></div>` : ""}
-        <div class="meta-kv"><span class="meta-k">Full Path</span><span class="meta-v" dir="ltr">${esc(meta.full_path)}</span></div>
+        <div class="meta-kv"><span class="meta-k">Full Path</span><span class="meta-v" dir="auto">${esc(meta.full_path)}</span></div>
       </div>
 
       ${meta.activity && meta.activity.length ? `

@@ -50,6 +50,7 @@ pub struct ItemMetadata {
     pub item_type: String, // "folder" | "file"
     pub relative_path: String,
     pub full_path: String,
+    pub storage_location: String,
     pub parent_folder: String,
     pub extension: String,
     pub size_bytes: u64,
@@ -418,6 +419,7 @@ pub fn get_metadata(data_dir: &Path, relative_path: &str) -> Result<ItemMetadata
             item_type: "folder".into(),
             relative_path: rel_str,
             full_path: full.to_string_lossy().to_string(),
+            storage_location: "Local Storage".into(),
             parent_folder,
             extension: String::new(),
             size_bytes: total_size,
@@ -450,6 +452,7 @@ pub fn get_metadata(data_dir: &Path, relative_path: &str) -> Result<ItemMetadata
             item_type: "file".into(),
             relative_path: rel_str,
             full_path: full.to_string_lossy().to_string(),
+            storage_location: "Local Storage".into(),
             parent_folder,
             extension,
             size_bytes,

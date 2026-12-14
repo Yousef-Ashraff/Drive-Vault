@@ -38,10 +38,18 @@ pub struct SupabaseSession {
     pub user: PublicUser,
 }
 
+#[derive(Debug, Clone, Default)]
+struct GDriveInfo {
+    root_folder_name: String,
+    account_name: String,
+    account_email: String,
+}
+
 pub struct SupabaseBackend {
     pub config: SupabaseConfig,
     http: Client,
     sessions: Mutex<HashMap<String, SupabaseSession>>,
+    gdrive_info: Mutex<Option<GDriveInfo>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,6 +282,7 @@ impl SupabaseBackend {
             config,
             http,
             sessions: Mutex::new(HashMap::new()),
+            gdrive_info: Mutex::new(None),
         }
     }
 
@@ -686,6 +695,73 @@ impl SupabaseBackend {
         format!("{}/functions/v1/gdrive-proxy", self.config.url)
     }
 
+    fn fetch_gdrive_info(&self, token: &str) -> GDriveInfo {
+        if let Some(cached) = self.gdrive_info.lock().unwrap().clone() {
+            return cached;
+        }
+        let mut info = GDriveInfo::default();
+        if let Ok(resp) = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "action": "info" }))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>() {
+                    info.root_folder_name = v
+                        .get("root_folder_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    info.account_name = v
+                        .get("account_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    info.account_email = v
+                        .get("account_email")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    *self.gdrive_info.lock().unwrap() = Some(info.clone());
+                }
+            }
+        }
+        info
+    }
+
+    fn format_gdrive_label(&self, info: &GDriveInfo) -> String {
+        let mut parts = Vec::new();
+        if !info.root_folder_name.is_empty() {
+            parts.push(info.root_folder_name.clone());
+        }
+        if !info.account_name.is_empty() && !info.account_email.is_empty() {
+            parts.push(format!("{} <{}>", info.account_name, info.account_email));
+        } else if !info.account_email.is_empty() {
+            parts.push(info.account_email.clone());
+        } else if !info.account_name.is_empty() {
+            parts.push(info.account_name.clone());
+        }
+        if parts.is_empty() {
+            "Google Drive".into()
+        } else {
+            format!("Google Drive ({})", parts.join(" — "))
+        }
+    }
+
+    fn format_gdrive_path(&self, info: &GDriveInfo, rel: &str) -> String {
+        if info.root_folder_name.is_empty() {
+            format!("Google Drive / {rel}")
+        } else {
+            format!("Google Drive / {} / {rel}", info.root_folder_name)
+        }
+    }
+
     fn gdrive_ensure_folder(&self, token: &str, folder_path: &str) -> Result<(), String> {
         let resp = self
             .http
@@ -1012,12 +1088,40 @@ impl SupabaseBackend {
                             .get("limit_bytes")
                             .and_then(|x| x.as_u64())
                             .unwrap_or(15 * 1024 * 1024 * 1024);
+                        let info = GDriveInfo {
+                            root_folder_name: v
+                                .get("root_folder_name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            account_name: v
+                                .get("account_name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            account_email: v
+                                .get("account_email")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                        };
+                        if !info.root_folder_name.is_empty() || !info.account_email.is_empty() {
+                            *self.gdrive_info.lock().unwrap() = Some(info.clone());
+                        }
+                        let plan_label = if !info.root_folder_name.is_empty() {
+                            format!("Google Drive ({})", info.root_folder_name)
+                        } else {
+                            "Google Drive Storage".into()
+                        };
                         return Ok(build_storage_usage(
                             used,
                             limit,
                             files.len(),
                             folders.len(),
-                            "Google Drive Storage".into(),
+                            plan_label,
                         ));
                     }
                 }
@@ -1193,6 +1297,36 @@ impl SupabaseBackend {
         match file_opt {
             None => {
                 let file_rows = self.fetch_folder_files_rows(token, &folder.id)?;
+                let has_gdrive = file_rows.iter().any(|r| r.storage_key.starts_with("gdrive:"));
+                let has_supabase = file_rows
+                    .iter()
+                    .any(|r| !r.storage_key.starts_with("gdrive:"));
+                let is_gdrive_folder =
+                    has_gdrive || (file_rows.is_empty() && self.config.storage_provider == "gdrive");
+
+                let (storage_location, full_path) = if is_gdrive_folder && has_supabase {
+                    let info = self.fetch_gdrive_info(token);
+                    (
+                        format!(
+                            "{} & Supabase Storage ({})",
+                            self.format_gdrive_label(&info),
+                            self.config.bucket
+                        ),
+                        self.format_gdrive_path(&info, &folder.name),
+                    )
+                } else if is_gdrive_folder {
+                    let info = self.fetch_gdrive_info(token);
+                    (
+                        self.format_gdrive_label(&info),
+                        self.format_gdrive_path(&info, &folder.name),
+                    )
+                } else {
+                    (
+                        format!("Supabase Storage ({})", self.config.bucket),
+                        format!("Supabase / {} / {}", self.config.bucket, folder.name),
+                    )
+                };
+
                 let files: Vec<FileItem> = file_rows
                     .iter()
                     .map(|r| self.file_row_to_item(&folder.name, r))
@@ -1204,7 +1338,8 @@ impl SupabaseBackend {
                     name: folder.name.clone(),
                     item_type: "folder".into(),
                     relative_path: folder.name.clone(),
-                    full_path: format!("supabase://{}/{}", self.config.bucket, folder.name),
+                    full_path,
+                    storage_location,
                     parent_folder: String::new(),
                     extension: String::new(),
                     size_bytes: total_size,
@@ -1226,14 +1361,28 @@ impl SupabaseBackend {
             }
             Some(file) => {
                 let size = file.size_bytes.max(0) as u64;
+                let rel_path = format!("{}/{}", folder.name, file.relative_in_folder);
+                let (storage_location, full_path) = if file.storage_key.starts_with("gdrive:") {
+                    let info = self.fetch_gdrive_info(token);
+                    (
+                        self.format_gdrive_label(&info),
+                        self.format_gdrive_path(&info, &rel_path),
+                    )
+                } else {
+                    (
+                        format!("Supabase Storage ({})", self.config.bucket),
+                        format!("Supabase / {} / {}", self.config.bucket, rel_path),
+                    )
+                };
                 let item = self.file_row_to_item(&folder.name, &file);
                 let activity = self.fetch_activity(token, "file", &file.id);
 
                 Ok(ItemMetadata {
                     name: file.name.clone(),
                     item_type: "file".into(),
-                    relative_path: format!("{}/{}", folder.name, file.relative_in_folder),
-                    full_path: format!("supabase://{}/{}", self.config.bucket, file.storage_key),
+                    relative_path: rel_path,
+                    full_path,
+                    storage_location,
                     parent_folder: folder.name,
                     extension: file.extension,
                     size_bytes: size,
