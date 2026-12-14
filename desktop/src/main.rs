@@ -18,8 +18,16 @@ use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, WindowBuilder};
 use wry::{DragDropEvent, WebContext, WebViewBuilder};
+
+const APP_ICON_RGBA_64: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
+
+fn load_app_icon() -> Option<Icon> {
+    Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
+}
 
 use crate::auth::AuthManager;
 use crate::metadata::MetadataStore;
@@ -129,10 +137,18 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let mut window_builder = WindowBuilder::new()
         .with_title("Drive Vault — File Retriever")
         .with_inner_size(LogicalSize::new(1240.0, 800.0))
         .with_min_inner_size(LogicalSize::new(900.0, 620.0))
+        .with_window_icon(load_app_icon());
+
+    #[cfg(target_os = "windows")]
+    {
+        window_builder = window_builder.with_taskbar_icon(load_app_icon());
+    }
+
+    let window = window_builder
         .build(&event_loop)
         .expect("Failed to create desktop window");
 
