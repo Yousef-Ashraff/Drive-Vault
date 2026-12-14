@@ -1679,6 +1679,27 @@ impl SupabaseBackend {
             .map_err(|e| format!("Invalid response updating member role: {e}"))
     }
 
+    pub fn admin_remove_member(&self, token: &str, user_id: &str) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "admin-remove-member",
+                "user_id": user_id.trim()
+            }))
+            .send()
+            .map_err(|e| format!("Network error removing member: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response removing member: {e}"))
+    }
+
     // ---------- Public Drive API ----------
     pub fn list_root_folders(&self, token: &str) -> Result<Vec<FolderItem>, String> {
         let folders = self.fetch_all_folders(token)?;

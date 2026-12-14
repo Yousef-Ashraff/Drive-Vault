@@ -804,6 +804,58 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // Admin: permanently remove a member account (cannot remove self)
+    if (payload.action === "admin-remove-member") {
+      if (!user.is_admin) {
+        return jsonResp(403, { error: "Admin permission required to remove members." });
+      }
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+      const targetUserId = String(payload.user_id || "").trim();
+      if (!targetUserId) {
+        return jsonResp(400, { error: "Missing 'user_id'." });
+      }
+      if (targetUserId === user.id) {
+        return jsonResp(400, { error: "You cannot remove your own account." });
+      }
+
+      const pResp = await fetch(
+        `${svc.url}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUserId)}&select=id,username,email&limit=1`,
+        { headers: svc.headers },
+      );
+      const pRows = pResp.ok ? await pResp.json().catch(() => []) : [];
+      const targetName =
+        Array.isArray(pRows) && pRows[0]?.username ? String(pRows[0].username) : targetUserId;
+
+      // Delete from Supabase Auth (cascades to profiles & recent_searches; preserves shared files/folders)
+      const delAuthResp = await fetch(
+        `${svc.url}/auth/v1/admin/users/${encodeURIComponent(targetUserId)}`,
+        {
+          method: "DELETE",
+          headers: svc.headers,
+        },
+      );
+      if (!delAuthResp.ok && delAuthResp.status !== 404) {
+        const errText = await delAuthResp.text();
+        return jsonResp(500, { error: `Failed to remove member from Auth: ${errText}` });
+      }
+
+      // Defensive cleanup of profiles row if still present
+      await fetch(
+        `${svc.url}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUserId)}`,
+        { method: "DELETE", headers: svc.headers },
+      ).catch(() => {});
+
+      return jsonResp(200, {
+        ok: true,
+        removed: true,
+        user_id: targetUserId,
+        message: `Removed member "${targetName}" permanently.`,
+      });
+    }
+
     const accounts = await loadDriveAccounts();
     if (!accounts.length) {
       return jsonResp(500, {

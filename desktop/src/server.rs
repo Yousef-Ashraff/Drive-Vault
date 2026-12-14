@@ -112,6 +112,11 @@ struct SetMemberRoleReq {
     is_admin: bool,
 }
 
+#[derive(Deserialize)]
+struct RemoveMemberReq {
+    user_id: String,
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -1270,6 +1275,22 @@ fn handle_request(state: &AppState, mut req: Request) {
                             Err(e) => err_response(400, e),
                         }
                     }
+                    None => err_response(
+                        400,
+                        "Admin panel is only available in Cloud (Supabase) mode.",
+                    ),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/admin/members/remove") => {
+            match read_json_body::<RemoveMemberReq>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => match sb.admin_remove_member(&tok, &body.user_id) {
+                        Ok(v) => json_response(200, &v),
+                        Err(e) => err_response(400, e),
+                    },
                     None => err_response(
                         400,
                         "Admin panel is only available in Cloud (Supabase) mode.",

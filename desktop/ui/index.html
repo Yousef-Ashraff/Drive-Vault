@@ -2756,12 +2756,14 @@
             let actionHtml = "";
             if (m.is_self) {
               actionHtml = `<span style="font-size:12px;color:var(--text-muted);font-weight:600">Current Admin</span>`;
-            } else if (m.is_admin) {
-              actionHtml = `<button class="btn btn-danger-outline" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="0">Remove Admin</button>`;
-            } else if (m.is_active) {
-              actionHtml = `<button class="btn btn-primary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="1">Make Admin</button>`;
             } else {
-              actionHtml = `<span style="font-size:12px;color:var(--text-muted)">Must be active</span>`;
+              const roleBtn = m.is_admin
+                ? `<button class="btn btn-secondary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="0">Remove Admin</button>`
+                : m.is_active
+                  ? `<button class="btn btn-primary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="1">Make Admin</button>`
+                  : `<span style="font-size:12px;color:var(--text-muted)">Must be active</span>`;
+              const removeBtn = `<button class="btn btn-danger-outline" type="button" style="padding:5px 10px;font-size:12px" data-remove-member-id="${esc(m.id)}" data-remove-member-name="${esc(m.username)}" data-remove-member-email="${esc(m.email)}">Remove</button>`;
+              actionHtml = `<div style="display:inline-flex;align-items:center;gap:6px;justify-content:flex-end">${roleBtn}${removeBtn}</div>`;
             }
 
             return `
@@ -2852,6 +2854,57 @@
         const makeAdmin = btn.getAttribute("data-role-make") === "1";
         confirmChangeMemberRole(userId, username, makeAdmin);
       };
+    });
+
+    panel.querySelectorAll("[data-remove-member-id]").forEach((btn) => {
+      btn.onclick = () => {
+        const userId = btn.getAttribute("data-remove-member-id");
+        const username = btn.getAttribute("data-remove-member-name") || "this member";
+        const email = btn.getAttribute("data-remove-member-email") || "";
+        confirmRemoveMember(userId, username, email);
+      };
+    });
+  }
+
+  function confirmRemoveMember(userId, username, email) {
+    openModal({
+      title: "Remove Member",
+      bodyHtml: `
+        <p style="font-size:14px;color:var(--text);line-height:1.55">
+          Permanently remove <strong>${esc(username)}</strong>${email ? ` (<code>${esc(email)}</code>)` : ""} from Drive Vault?
+        </p>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-top:8px">
+          They will no longer be able to sign in. Any shared folders and files they uploaded will remain safely in Drive Vault.
+        </p>
+        <div id="remove-member-err" class="alert-box alert-danger hidden" style="margin-top:10px"></div>
+      `,
+      buttons: [
+        { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+        {
+          label: "Remove Member",
+          cls: "btn-danger",
+          onClick: async (btn) => {
+            const errEl = $("remove-member-err");
+            errEl.classList.add("hidden");
+            btn.disabled = true;
+            btn.textContent = "Removing...";
+            try {
+              const res = await api("/api/admin/members/remove", {
+                method: "POST",
+                body: JSON.stringify({ user_id: userId }),
+              });
+              closeModal();
+              showToast(res.message || "Member removed.", "success");
+              await loadAdminMembers();
+            } catch (err) {
+              errEl.textContent = err.message || "Failed to remove member.";
+              errEl.classList.remove("hidden");
+              btn.disabled = false;
+              btn.textContent = "Remove Member";
+            }
+          },
+        },
+      ],
     });
   }
 
