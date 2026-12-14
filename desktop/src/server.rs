@@ -101,6 +101,11 @@ struct RemoveGDriveReq {
     account_id: String,
 }
 
+#[derive(Deserialize)]
+struct OpenUrlReq {
+    url: String,
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -1077,6 +1082,24 @@ fn handle_request(state: &AppState, mut req: Request) {
                         }
                     }
                     Err(e) => err_response(404, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Post, "/api/open-url") => match read_json_body::<OpenUrlReq>(&mut req) {
+            Ok(body) => {
+                let url = body.url.trim();
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    match Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", url])
+                        .spawn()
+                    {
+                        Ok(_) => json_response(200, &json!({ "ok": true })),
+                        Err(e) => err_response(500, format!("Failed to open browser: {e}")),
+                    }
+                } else {
+                    err_response(400, "Only http:// and https:// URLs are allowed.")
                 }
             }
             Err(e) => err_response(400, e),

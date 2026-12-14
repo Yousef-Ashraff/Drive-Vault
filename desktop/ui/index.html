@@ -706,6 +706,25 @@
     font-size: 11.5px;
     word-break: break-all;
   }
+  .admin-guide-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: #e8f0fe;
+    color: #1a73e8;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-decoration: underline;
+    cursor: pointer;
+    word-break: break-all;
+  }
+  .admin-guide-link:hover {
+    background: #d2e3fc;
+    color: #174ea6;
+  }
   .admin-copy-row {
     margin-top: 8px;
     padding-top: 8px;
@@ -2269,8 +2288,8 @@
         <div class="admin-guide-box">
           <div class="admin-guide-title">How to connect a new 15 GB Google Drive account (Admin Guide)</div>
           <ol class="admin-guide-steps">
-            <li>Sign in to the <strong>new Gmail account</strong> on <code>https://drive.google.com</code>, create an empty folder (e.g. <code>DriveVault_Storage_2</code>), open it, and copy its <strong>URL or Folder ID</strong>.</li>
-            <li>Open <code>https://developers.google.com/oauthplayground</code>, click the <strong>⚙️ Settings</strong> gear (top-right), check <strong>Use your own OAuth credentials</strong>, and paste Drive Vault's <strong>OAuth Client ID &amp; Client Secret</strong>.</li>
+            <li>Sign in to the <strong>new Gmail account</strong> on <a class="admin-guide-link" href="https://drive.google.com" data-ext-url="https://drive.google.com">https://drive.google.com &#8599;</a>, create an empty folder (e.g. <code>DriveVault_Storage_2</code>), open it, and copy its <strong>URL or Folder ID</strong>.</li>
+            <li>Open <a class="admin-guide-link" href="https://developers.google.com/oauthplayground" data-ext-url="https://developers.google.com/oauthplayground">https://developers.google.com/oauthplayground &#8599;</a>, click the <strong>⚙️ Settings</strong> gear (top-right), check <strong>Use your own OAuth credentials</strong>, and paste Drive Vault's <strong>OAuth Client ID &amp; Client Secret</strong>.</li>
             <li>In Step 1, enter scope <code>https://www.googleapis.com/auth/drive</code> &rarr; click <strong>Authorize APIs</strong> &rarr; sign in with the <strong>new Gmail</strong> (click <em>Advanced &rarr; Go to Drive Vault &rarr; Continue &rarr; Allow</em>).</li>
             <li>In Step 2, click <strong>Exchange authorization code for tokens</strong> and copy the <strong>Refresh token</strong> (starts with <code>1//...</code>), then paste both below.</li>
           </ol>
@@ -2397,6 +2416,21 @@
         }
       };
     }
+    $("modal-body").querySelectorAll("[data-ext-url]").forEach((link) => {
+      link.onclick = async (e) => {
+        e.preventDefault();
+        const url = link.getAttribute("data-ext-url");
+        if (!url) return;
+        try {
+          await api("/api/open-url", {
+            method: "POST",
+            body: JSON.stringify({ url }),
+          });
+        } catch (err) {
+          showToast(err.message || "Could not open link in browser.", "error");
+        }
+      };
+    });
   }
 
   $("btn-admin-add-drive").onclick = (e) => {
