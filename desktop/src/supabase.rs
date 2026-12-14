@@ -1697,14 +1697,13 @@ impl SupabaseBackend {
         storages.push(sb_breakdown);
 
         if !sb_active && gdrive_ok_count > 0 {
-            let bar_label = if gdrive_ok_count > 1 {
-                format!("Google Drives ({gdrive_ok_count} accounts)")
-            } else {
-                gdrive_first_label.unwrap_or_else(|| "Google Drive Storage".into())
-            };
+            let combined_used = gdrive_total_used.saturating_add(sb_used_bytes);
+            let combined_limit = gdrive_total_limit.saturating_add(self.config.storage_limit_bytes);
+            let total_count = storages.len();
+            let bar_label = format!("Cloud Storage ({total_count} storages)");
             return Ok(build_storage_usage(
-                gdrive_total_used,
-                gdrive_total_limit,
+                combined_used,
+                combined_limit,
                 files.len(),
                 folders.len(),
                 bar_label,
