@@ -1,5 +1,6 @@
-# Secrets & local configuration (NEVER commit .env)
+# Secrets & local configuration (NEVER commit .env or OAuth secret files)
 .env
+client_secret*.json
 
 # Python virtual environment & caches
 venv/

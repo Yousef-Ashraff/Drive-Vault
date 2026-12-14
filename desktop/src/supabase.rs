@@ -686,15 +686,49 @@ impl SupabaseBackend {
         format!("{}/functions/v1/gdrive-proxy", self.config.url)
     }
 
+    fn gdrive_ensure_folder(&self, token: &str, folder_path: &str) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "create-folder",
+                "folder_path": folder_path
+            }))
+            .send()
+            .map_err(|e| format!("Google Drive folder sync error: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        Ok(())
+    }
+
+    fn gdrive_delete_folder(&self, token: &str, folder_name: &str) {
+        let _ = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "delete-folder",
+                "folder_name": folder_name
+            }))
+            .send();
+    }
+
     fn gdrive_upload_file(
         &self,
         token: &str,
         local_path: &Path,
         file_name: &str,
+        folder_path: &str,
     ) -> Result<String, String> {
         let content_type = guess_content_type(file_name);
 
-        // 1. Ask Edge Function to open a Google Drive resumable upload session
+        // 1. Ask Edge Function to open a Google Drive resumable upload session inside folder_path
         let init_resp = self
             .http
             .post(self.gdrive_proxy_url())
@@ -703,6 +737,7 @@ impl SupabaseBackend {
             .json(&json!({
                 "action": "create-upload-url",
                 "file_name": file_name,
+                "folder_path": folder_path,
                 "content_type": content_type
             }))
             .send()
@@ -1077,6 +1112,9 @@ impl SupabaseBackend {
         let row = created
             .pop()
             .ok_or_else(|| "Failed to create folder in Supabase.".to_string())?;
+        if self.config.storage_provider == "gdrive" {
+            let _ = self.gdrive_ensure_folder(token, &row.name);
+        }
         self.log_activity(token, "folder", &row.id, "Created folder", actor, "Folder created");
 
         Ok(FolderItem {
@@ -1560,7 +1598,18 @@ impl SupabaseBackend {
         let now = Utc::now().to_rfc3339();
 
         let storage_key = if self.config.storage_provider == "gdrive" {
-            self.gdrive_upload_file(token, local_file, &file_name)?
+            // Preserve nested subfolder structure if rel_in_folder contains subdirectories
+            let rel_parent = Path::new(rel_in_folder)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .replace('\\', "/");
+            let gdrive_folder_path = if rel_parent.is_empty() {
+                folder_name.to_string()
+            } else {
+                format!("{folder_name}/{rel_parent}")
+            };
+            self.gdrive_upload_file(token, local_file, &file_name, &gdrive_folder_path)?
         } else {
             let key = make_storage_key(folder_id, &file_id, &ext);
             self.storage_upload_file(token, &key, local_file, &file_name)?;
@@ -1670,6 +1719,10 @@ impl SupabaseBackend {
                 let folder = rows
                     .pop()
                     .ok_or_else(|| "Failed to create folder.".to_string())?;
+
+                if self.config.storage_provider == "gdrive" {
+                    let _ = self.gdrive_ensure_folder(token, &folder.name);
+                }
 
                 let total = source_files.len();
                 let mut copied_paths = Vec::new();
@@ -2173,6 +2226,9 @@ impl SupabaseBackend {
 
                 let keys: Vec<String> = files.iter().map(|f| f.storage_key.clone()).collect();
                 self.storage_delete_keys(token, &keys);
+                if self.config.storage_provider == "gdrive" {
+                    self.gdrive_delete_folder(token, &folder.name);
+                }
                 progress.step(files.len(), total, "Cleaning activity logs...");
 
                 for f in &files {

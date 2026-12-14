@@ -1,22 +1,21 @@
 // Supabase Edge Function: gdrive-proxy
 // Securely bridges authenticated Drive Vault users to your Google Drive storage
 // using OAuth Refresh Token stored ONLY in Supabase Edge Function Secrets.
+// Mirrors the exact Drive Vault folder structure inside GDRIVE_ROOT_FOLDER_ID.
 //
 // Required Secrets (Supabase Dashboard -> Edge Functions -> Secrets):
 //   GDRIVE_CLIENT_ID
 //   GDRIVE_CLIENT_SECRET
 //   GDRIVE_REFRESH_TOKEN
 //   GDRIVE_ROOT_FOLDER_ID
-//
-// Built-in Supabase env vars used automatically:
-//   SUPABASE_URL
-//   SUPABASE_ANON_KEY
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+const FOLDER_MIME = "application/vnd.google-apps.folder";
 
 function jsonResp(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
@@ -73,6 +72,89 @@ async function getGoogleAccessToken(): Promise<string> {
   return data.access_token as string;
 }
 
+function escapeDriveQuery(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+async function findChildFolder(
+  accessToken: string,
+  parentId: string,
+  folderName: string,
+): Promise<string | null> {
+  const safeName = escapeDriveQuery(folderName);
+  const parentClause = parentId
+    ? `'${escapeDriveQuery(parentId)}' in parents and `
+    : "'root' in parents and ";
+  const q = `${parentClause}mimeType='${FOLDER_MIME}' and name='${safeName}' and trashed=false`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`;
+
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Google Drive folder lookup failed (${resp.status}): ${errText}`);
+  }
+  const data = await resp.json().catch(() => ({}));
+  const files = Array.isArray(data.files) ? data.files : [];
+  return files.length > 0 && files[0].id ? String(files[0].id) : null;
+}
+
+async function createChildFolder(
+  accessToken: string,
+  parentId: string,
+  folderName: string,
+): Promise<string> {
+  const metadata: Record<string, unknown> = {
+    name: folderName,
+    mimeType: FOLDER_MIME,
+  };
+  if (parentId) {
+    metadata.parents = [parentId];
+  }
+
+  const resp = await fetch("https://www.googleapis.com/drive/v3/files?fields=id", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json; charset=UTF-8",
+    },
+    body: JSON.stringify(metadata),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Google Drive folder create failed (${resp.status}): ${errText}`);
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!data.id) {
+    throw new Error("Google Drive did not return a folder ID.");
+  }
+  return String(data.id);
+}
+
+async function ensureFolderPath(
+  accessToken: string,
+  rootFolderId: string,
+  folderPath: string,
+): Promise<string> {
+  const segments = folderPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let currentParent = rootFolderId;
+  for (const seg of segments) {
+    const existing = await findChildFolder(accessToken, currentParent, seg);
+    if (existing) {
+      currentParent = existing;
+    } else {
+      currentParent = await createChildFolder(accessToken, currentParent, seg);
+    }
+  }
+  return currentParent;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
@@ -95,15 +177,36 @@ Deno.serve(async (req: Request) => {
     }
 
     const accessToken = await getGoogleAccessToken();
-    const rootFolderId = Deno.env.get("GDRIVE_ROOT_FOLDER_ID") ?? "";
+    const rawRoot = (Deno.env.get("GDRIVE_ROOT_FOLDER_ID") ?? "").trim();
+    const rootFolderId = rawRoot
+      .replace(/^.*\/folders\//, "")
+      .split("?")[0]
+      .split("/")[0]
+      .trim();
 
-    // 2. Action: start a Google Drive resumable upload session
+    // 2. Action: ensure/create a folder (or nested folder path) on Google Drive
+    if (payload.action === "create-folder") {
+      const folderPath = String(payload.folder_path || "").trim();
+      if (!folderPath) {
+        return jsonResp(400, { error: "Missing 'folder_path'." });
+      }
+      const folderId = await ensureFolderPath(accessToken, rootFolderId, folderPath);
+      return jsonResp(200, { folder_id: folderId });
+    }
+
+    // 3. Action: start a Google Drive resumable upload session inside the matching folder
     if (payload.action === "create-upload-url") {
       const fileName = String(payload.file_name || "file");
+      const folderPath = String(payload.folder_path || "").trim();
       const contentType = String(payload.content_type || "application/octet-stream");
+
+      const targetParentId = folderPath
+        ? await ensureFolderPath(accessToken, rootFolderId, folderPath)
+        : rootFolderId;
+
       const metadata: Record<string, unknown> = { name: fileName };
-      if (rootFolderId) {
-        metadata.parents = [rootFolderId];
+      if (targetParentId) {
+        metadata.parents = [targetParentId];
       }
 
       const initResp = await fetch(
@@ -133,7 +236,7 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { upload_url: uploadUrl });
     }
 
-    // 3. Action: download file bytes by Google Drive file ID
+    // 4. Action: download file bytes by Google Drive file ID
     if (payload.action === "download") {
       const fileId = String(payload.file_id || "").trim();
       if (!fileId) {
@@ -163,7 +266,7 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 4. Action: delete one or more Google Drive files
+    // 5. Action: delete one or more Google Drive files
     if (payload.action === "delete") {
       const ids: string[] = Array.isArray(payload.file_ids)
         ? payload.file_ids.map((x: unknown) => String(x)).filter(Boolean)
@@ -184,7 +287,23 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { deleted });
     }
 
-    // 5. Action: read live Google Drive storage quota (Used / Limit)
+    // 6. Action: delete a folder from Google Drive root
+    if (payload.action === "delete-folder") {
+      const folderName = String(payload.folder_name || "").trim();
+      if (!folderName) {
+        return jsonResp(400, { error: "Missing 'folder_name'." });
+      }
+      const folderId = await findChildFolder(accessToken, rootFolderId, folderName);
+      if (folderId) {
+        await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+      }
+      return jsonResp(200, { deleted: Boolean(folderId) });
+    }
+
+    // 7. Action: read live Google Drive storage quota (Used / Limit)
     if (payload.action === "quota") {
       const aboutResp = await fetch(
         "https://www.googleapis.com/drive/v3/about?fields=storageQuota",
