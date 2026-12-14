@@ -1606,6 +1606,32 @@ impl SupabaseBackend {
             .map_err(|e| format!("Invalid response from storage service: {e}"))
     }
 
+    pub fn sync_from_gdrive(&self, token: &str) -> Result<Value, String> {
+        if self.config.storage_provider != "gdrive" {
+            return Ok(json!({
+                "synced_folders": 0,
+                "synced_files": 0,
+                "accounts_checked": 0,
+                "message": "Google Drive sync is not enabled."
+            }));
+        }
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "action": "sync-from-gdrive" }))
+            .send()
+            .map_err(|e| format!("Network error syncing Google Drive: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response from Google Drive sync: {e}"))
+    }
+
     // ---------- Public Drive API ----------
     pub fn list_root_folders(&self, token: &str) -> Result<Vec<FolderItem>, String> {
         let folders = self.fetch_all_folders(token)?;

@@ -233,6 +233,72 @@ function escapeDriveQuery(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
+function normalizeText(input: string): string {
+  let out = "";
+  let prevSpace = true;
+  for (const ch of input.trim()) {
+    const code = ch.codePointAt(0) ?? 0;
+    if ((code >= 0x064b && code <= 0x065f) || code === 0x0670 || code === 0x0640) {
+      continue;
+    }
+    let mapped = ch;
+    if (ch === "أ" || ch === "إ" || ch === "آ" || ch === "ٱ") mapped = "ا";
+    else if (ch === "ة") mapped = "ه";
+    else if (ch === "ى" || ch === "ئ") mapped = "ي";
+    else if (ch === "ؤ") mapped = "و";
+
+    const mCode = mapped.codePointAt(0) ?? 0;
+    const isArabic = mCode >= 0x0600 && mCode <= 0x06ff;
+    const isAlnum = /[\p{L}\p{N}]/u.test(mapped);
+    if (isAlnum || isArabic) {
+      out += mapped.toLowerCase();
+      prevSpace = false;
+    } else if (!prevSpace) {
+      out += " ";
+      prevSpace = true;
+    }
+  }
+  return out.trim();
+}
+
+interface DriveChildItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  sha256Checksum?: string;
+  createdTime?: string;
+  modifiedTime?: string;
+}
+
+async function listDirectChildren(
+  accessToken: string,
+  parentId: string,
+): Promise<DriveChildItem[]> {
+  const results: DriveChildItem[] = [];
+  let pageToken = "";
+  const q = `'${escapeDriveQuery(parentId)}' in parents and trashed=false`;
+  for (let page = 0; page < 20; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const url =
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}` +
+      `&fields=nextPageToken,files(id,name,mimeType,size,sha256Checksum,createdTime,modifiedTime)&pageSize=200${tokenParam}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) break;
+    const data = await resp.json().catch(() => ({}));
+    if (Array.isArray(data.files)) {
+      for (const f of data.files) {
+        if (f && f.id && f.name) results.push(f as DriveChildItem);
+      }
+    }
+    if (!data.nextPageToken) break;
+    pageToken = String(data.nextPageToken);
+  }
+  return results;
+}
+
 async function findChildFolder(
   accessToken: string,
   parentId: string,
@@ -610,6 +676,192 @@ Deno.serve(async (req: Request) => {
     if (payload.action === "list-quotas") {
       const results = await Promise.all(accounts.map((acc) => fetchAccountQuota(acc)));
       return jsonResp(200, { accounts: results });
+    }
+
+    if (payload.action === "sync-from-gdrive") {
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+
+      // Load existing folders & files from Postgres
+      const [foldersResp, filesResp] = await Promise.all([
+        fetch(`${svc.url}/rest/v1/folders?select=id,name,normalized_name`, { headers: svc.headers }),
+        fetch(`${svc.url}/rest/v1/files?select=id,folder_id,relative_in_folder,storage_key`, {
+          headers: svc.headers,
+        }),
+      ]);
+
+      const folderRows = foldersResp.ok ? await foldersResp.json().catch(() => []) : [];
+      const fileRows = filesResp.ok ? await filesResp.json().catch(() => []) : [];
+
+      const folderByNorm = new Map<string, { id: string; name: string }>();
+      if (Array.isArray(folderRows)) {
+        for (const row of folderRows) {
+          if (row.normalized_name && row.id) {
+            folderByNorm.set(String(row.normalized_name), {
+              id: String(row.id),
+              name: String(row.name || ""),
+            });
+          }
+        }
+      }
+
+      const existingStorageKeys = new Set<string>();
+      const existingFolderRel = new Set<string>();
+      if (Array.isArray(fileRows)) {
+        for (const row of fileRows) {
+          if (row.storage_key) existingStorageKeys.add(String(row.storage_key));
+          if (row.folder_id && row.relative_in_folder) {
+            existingFolderRel.add(
+              `${row.folder_id}::${String(row.relative_in_folder).toLowerCase()}`,
+            );
+          }
+        }
+      }
+
+      let syncedFolders = 0;
+      let syncedFiles = 0;
+      let accountsChecked = 0;
+
+      for (const acc of accounts) {
+        if (!acc.root_folder_id) continue;
+        let accessToken: string;
+        try {
+          accessToken = await getGoogleAccessToken(acc);
+        } catch {
+          continue;
+        }
+        accountsChecked += 1;
+
+        const rootChildren = await listDirectChildren(accessToken, acc.root_folder_id);
+        for (const child of rootChildren) {
+          if (child.mimeType !== FOLDER_MIME) continue;
+          const folderName = child.name.trim();
+          const norm = normalizeText(folderName);
+          if (!folderName || !norm) continue;
+
+          let folderEntry = folderByNorm.get(norm);
+          if (!folderEntry) {
+            const nowIso = new Date().toISOString();
+            const createdIso = child.createdTime || nowIso;
+            const modifiedIso = child.modifiedTime || createdIso;
+            const insFolder = await fetch(`${svc.url}/rest/v1/folders`, {
+              method: "POST",
+              headers: { ...svc.headers, Prefer: "return=representation" },
+              body: JSON.stringify({
+                name: folderName,
+                normalized_name: norm,
+                created_by: "Google Drive Sync",
+                created_at: createdIso,
+                modified_by: "Google Drive Sync",
+                modified_at: modifiedIso,
+              }),
+            });
+            if (insFolder.ok) {
+              const inserted = await insFolder.json().catch(() => []);
+              if (Array.isArray(inserted) && inserted[0]?.id) {
+                folderEntry = { id: String(inserted[0].id), name: folderName };
+                folderByNorm.set(norm, folderEntry);
+                syncedFolders += 1;
+
+                await fetch(`${svc.url}/rest/v1/activity_log`, {
+                  method: "POST",
+                  headers: svc.headers,
+                  body: JSON.stringify({
+                    target_type: "folder",
+                    target_id: folderEntry.id,
+                    action: "Synced from Google Drive",
+                    actor: "Google Drive Sync",
+                    details: `Discovered in Google Drive #${acc.id}`,
+                  }),
+                }).catch(() => {});
+              }
+            }
+          }
+
+          if (!folderEntry) continue;
+
+          // Recursively scan files inside this Google Drive folder
+          const queue: Array<{ gdId: string; prefix: string }> = [
+            { gdId: child.id, prefix: "" },
+          ];
+          while (queue.length > 0) {
+            const current = queue.shift()!;
+            const items = await listDirectChildren(accessToken, current.gdId);
+            for (const item of items) {
+              if (item.mimeType === FOLDER_MIME) {
+                const nextPrefix = current.prefix ? `${current.prefix}/${item.name}` : item.name;
+                queue.push({ gdId: item.id, prefix: nextPrefix });
+                continue;
+              }
+              // Skip native Google Docs/Sheets/Slides virtual docs (no binary size)
+              if (item.mimeType.startsWith("application/vnd.google-apps.")) {
+                continue;
+              }
+
+              const relInFolder = current.prefix ? `${current.prefix}/${item.name}` : item.name;
+              const canonicalKey = `gdrive:${acc.id}:${item.id}`;
+              const legacyKey = acc.id === "1" ? `gdrive:${item.id}` : "";
+              const relLookup = `${folderEntry.id}::${relInFolder.toLowerCase()}`;
+
+              if (
+                existingStorageKeys.has(canonicalKey) ||
+                (legacyKey && existingStorageKeys.has(legacyKey)) ||
+                existingFolderRel.has(relLookup)
+              ) {
+                continue;
+              }
+
+              const dotIdx = item.name.lastIndexOf(".");
+              const ext = dotIdx > 0 ? item.name.slice(dotIdx + 1).toLowerCase() : "";
+              const sizeBytes = Number(item.size || 0);
+              const nowIso = new Date().toISOString();
+              const createdIso = item.createdTime || nowIso;
+              const modifiedIso = item.modifiedTime || createdIso;
+
+              const insFile = await fetch(`${svc.url}/rest/v1/files`, {
+                method: "POST",
+                headers: { ...svc.headers, Prefer: "return=representation" },
+                body: JSON.stringify({
+                  folder_id: folderEntry.id,
+                  name: item.name,
+                  relative_in_folder: relInFolder,
+                  normalized_name: normalizeText(item.name),
+                  storage_key: canonicalKey,
+                  extension: ext,
+                  size_bytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+                  sha256: item.sha256Checksum || "",
+                  created_by: "Google Drive Sync",
+                  created_at: createdIso,
+                  uploaded_by: "Google Drive Sync",
+                  uploaded_at: createdIso,
+                  modified_by: "Google Drive Sync",
+                  modified_at: modifiedIso,
+                }),
+              });
+
+              if (insFile.ok) {
+                existingStorageKeys.add(canonicalKey);
+                existingFolderRel.add(relLookup);
+                syncedFiles += 1;
+              }
+            }
+          }
+        }
+      }
+
+      const message =
+        syncedFolders === 0 && syncedFiles === 0
+          ? "Already up to date with Google Drive."
+          : `Synced ${syncedFolders} new folder(s) and ${syncedFiles} new file(s) from Google Drive.`;
+
+      return jsonResp(200, {
+        synced_folders: syncedFolders,
+        synced_files: syncedFiles,
+        accounts_checked: accountsChecked,
+        message,
+      });
     }
 
     if (payload.action === "quota" || payload.action === "info") {

@@ -1231,6 +1231,22 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         }
 
+        (Method::Post, "/api/sync-gdrive") => match state.supabase {
+            Some(ref sb) => match sb.sync_from_gdrive(&tok) {
+                Ok(v) => json_response(200, &v),
+                Err(e) => err_response(500, e),
+            },
+            None => json_response(
+                200,
+                &json!({
+                    "synced_folders": 0,
+                    "synced_files": 0,
+                    "accounts_checked": 0,
+                    "message": "Local mode — nothing to sync."
+                }),
+            ),
+        },
+
         (Method::Post, "/api/redo") => match state.undo.pop_redo(&user.id) {
             None => err_response(400, "Nothing to redo."),
             Some(action) => match execute_inverse_action(state, &tok, &user, action, true) {

@@ -1683,6 +1683,7 @@
         loadRecentSearches();
         loadAdminStorageStatus();
         loadCurrentView();
+        syncFromGoogleDriveInBackground();
       }
     } catch {
       doLogoutLocal();
@@ -2401,6 +2402,7 @@
               });
               closeModal();
               showToast(res.message || "New Google Drive storage connected!", "success");
+              await syncFromGoogleDriveInBackground();
               await loadStorageUsage();
               if (lastStorageUsage) {
                 renderStoragePopover(lastStorageUsage);
@@ -2538,8 +2540,31 @@
     loadStorageUsage();
   }
 
+  let gdriveSyncInFlight = false;
+
+  async function syncFromGoogleDrive() {
+    if (!state.token || gdriveSyncInFlight) return null;
+    gdriveSyncInFlight = true;
+    try {
+      return await api("/api/sync-gdrive", { method: "POST" });
+    } catch {
+      return null;
+    } finally {
+      gdriveSyncInFlight = false;
+    }
+  }
+
+  async function syncFromGoogleDriveInBackground() {
+    const res = await syncFromGoogleDrive();
+    if (res && ((res.synced_folders || 0) > 0 || (res.synced_files || 0) > 0)) {
+      showToast(res.message, "success");
+      await loadCurrentView();
+    }
+  }
+
   async function softRefresh(silent = false) {
     if (!state.token) return;
+    const syncRes = await syncFromGoogleDrive();
     await loadCurrentView();
     if (state.selectedMetaPath && !$("meta-drawer").classList.contains("hidden")) {
       try {
@@ -2549,7 +2574,13 @@
         state.selectedMetaPath = null;
       }
     }
-    if (!silent) showToast("Refreshed.", "info");
+    if (!silent) {
+      if (syncRes && ((syncRes.synced_folders || 0) > 0 || (syncRes.synced_files || 0) > 0)) {
+        showToast(syncRes.message, "success");
+      } else {
+        showToast("Refreshed & synced with Google Drive.", "info");
+      }
+    }
   }
 
   function renderToolbar() {
@@ -2574,7 +2605,7 @@
       `;
       $("btn-create-folder").onclick = promptCreateFolder;
       $("btn-upload-folder").onclick = startUploadFolder;
-      $("btn-refresh").onclick = loadCurrentView;
+      $("btn-refresh").onclick = () => softRefresh(false);
     } else {
       bc.innerHTML = `
         <button class="crumb-btn" id="btn-back-root" type="button">&larr; My Drive</button>
@@ -2589,7 +2620,7 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
           Upload File(s)
         </button>
-        <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh">&#x21bb;</button>
+        <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh &amp; Sync Google Drive (Ctrl+R)">&#x21bb;</button>
       `;
       $("btn-back-root").onclick = () => {
         state.currentFolder = null;
@@ -2599,7 +2630,7 @@
       $("btn-delete-current-folder").onclick = () =>
         confirmDelete(state.currentFolder, state.currentFolder, "folder", state.files.length);
       $("btn-upload-files").onclick = startUploadFiles;
-      $("btn-refresh").onclick = loadCurrentView;
+      $("btn-refresh").onclick = () => softRefresh(false);
     }
   }
 
