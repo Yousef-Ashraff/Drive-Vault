@@ -1312,7 +1312,12 @@ impl SupabaseBackend {
                             self.format_gdrive_label(&info),
                             self.config.bucket
                         ),
-                        self.format_gdrive_path(&info, &folder.name),
+                        format!(
+                            "{}\nSupabase / {} / {}",
+                            self.format_gdrive_path(&info, &folder.name),
+                            self.config.bucket,
+                            folder.name
+                        ),
                     )
                 } else if is_gdrive_folder {
                     let info = self.fetch_gdrive_info(token);
