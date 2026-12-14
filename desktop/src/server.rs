@@ -1183,7 +1183,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                     &json!({
                         "is_admin": false,
                         "has_default_oauth": false,
-                        "default_client_id": ""
+                        "default_client_id": "",
+                        "default_client_secret": ""
                     }),
                 ),
             },
@@ -1192,7 +1193,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                 &json!({
                     "is_admin": false,
                     "has_default_oauth": false,
-                    "default_client_id": ""
+                    "default_client_id": "",
+                    "default_client_secret": ""
                 }),
             ),
         },

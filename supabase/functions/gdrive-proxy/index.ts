@@ -464,14 +464,15 @@ Deno.serve(async (req: Request) => {
       return jsonResp(400, { error: "Missing 'action' in JSON body." });
     }
 
-    // Admin status check (returns whether caller is admin + safe public Client ID)
+    // Admin status check (returns whether caller is admin + OAuth credentials for admins only)
     if (payload.action === "admin-status") {
       const defaultClientId = (Deno.env.get("GDRIVE_CLIENT_ID") ?? "").trim();
-      const hasDefaultSecret = Boolean((Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim());
+      const defaultClientSecret = (Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim();
       return jsonResp(200, {
         is_admin: user.is_admin,
-        has_default_oauth: Boolean(defaultClientId && hasDefaultSecret),
+        has_default_oauth: Boolean(defaultClientId && defaultClientSecret),
         default_client_id: user.is_admin ? defaultClientId : "",
+        default_client_secret: user.is_admin ? defaultClientSecret : "",
       });
     }
 
