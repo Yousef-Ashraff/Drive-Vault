@@ -1,13 +1,33 @@
 // Supabase Edge Function: gdrive-proxy
-// Securely bridges authenticated Drive Vault users to your Google Drive storage
-// using OAuth Refresh Token stored ONLY in Supabase Edge Function Secrets.
-// Mirrors the exact Drive Vault folder structure inside GDRIVE_ROOT_FOLDER_ID.
+// Securely bridges authenticated Drive Vault users to ONE OR MULTIPLE Google Drive
+// accounts using OAuth Refresh Tokens stored ONLY in Supabase Edge Function Secrets.
 //
-// Required Secrets (Supabase Dashboard -> Edge Functions -> Secrets):
+// Single-account setup (backward compatible — automatically loaded as Account "1"):
 //   GDRIVE_CLIENT_ID
 //   GDRIVE_CLIENT_SECRET
 //   GDRIVE_REFRESH_TOKEN
 //   GDRIVE_ROOT_FOLDER_ID
+//
+// Multi-account setup (optional — add as many 15 GB Google Drive accounts as you want):
+//   GDRIVE_ACCOUNTS = JSON array, e.g.:
+//   [
+//     {
+//       "id": "1",
+//       "label": "Drive #1",
+//       "client_id": "...",
+//       "client_secret": "...",
+//       "refresh_token": "1//...",
+//       "root_folder_id": "..."
+//     },
+//     {
+//       "id": "2",
+//       "label": "Drive #2",
+//       "client_id": "...",
+//       "client_secret": "...",
+//       "refresh_token": "1//...",
+//       "root_folder_id": "..."
+//     }
+//   ]
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -16,6 +36,88 @@ const CORS_HEADERS = {
 };
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+
+interface DriveAccountConfig {
+  id: string;
+  label: string;
+  client_id: string;
+  client_secret: string;
+  refresh_token: string;
+  root_folder_id: string;
+}
+
+function cleanFolderId(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^.*\/folders\//, "")
+    .split("?")[0]
+    .split("/")[0]
+    .trim();
+}
+
+function loadDriveAccounts(): DriveAccountConfig[] {
+  const accounts: DriveAccountConfig[] = [];
+  const seenIds = new Set<string>();
+
+  const multiRaw = (Deno.env.get("GDRIVE_ACCOUNTS") ?? "").trim();
+  if (multiRaw) {
+    try {
+      const parsed = JSON.parse(multiRaw);
+      if (Array.isArray(parsed)) {
+        for (let i = 0; i < parsed.length; i++) {
+          const item = parsed[i] || {};
+          const id = String(item.id || i + 1).trim();
+          const client_id = String(item.client_id || "").trim();
+          const client_secret = String(item.client_secret || "").trim();
+          const refresh_token = String(item.refresh_token || "").trim();
+          const root_folder_id = cleanFolderId(String(item.root_folder_id || ""));
+          const label = String(item.label || `Google Drive #${id}`).trim();
+          if (id && client_id && client_secret && refresh_token && !seenIds.has(id)) {
+            seenIds.add(id);
+            accounts.push({
+              id,
+              label,
+              client_id,
+              client_secret,
+              refresh_token,
+              root_folder_id,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON; fall through to legacy single-account secrets
+    }
+  }
+
+  // Backward-compatible single-account secrets -> Account "1"
+  const cId = (Deno.env.get("GDRIVE_CLIENT_ID") ?? "").trim();
+  const cSec = (Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "").trim();
+  const rTok = (Deno.env.get("GDRIVE_REFRESH_TOKEN") ?? "").trim();
+  const rootId = cleanFolderId(Deno.env.get("GDRIVE_ROOT_FOLDER_ID") ?? "");
+  if (cId && cSec && rTok && !seenIds.has("1")) {
+    accounts.unshift({
+      id: "1",
+      label: "Google Drive #1",
+      client_id: cId,
+      client_secret: cSec,
+      refresh_token: rTok,
+      root_folder_id: rootId,
+    });
+  }
+
+  return accounts;
+}
+
+function findAccount(
+  accounts: DriveAccountConfig[],
+  accountId?: string | null,
+): DriveAccountConfig | null {
+  if (!accounts.length) return null;
+  const wanted = (accountId ?? "").trim();
+  if (!wanted) return accounts[0];
+  return accounts.find((a) => a.id === wanted) ?? null;
+}
 
 function jsonResp(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
@@ -39,21 +141,11 @@ async function verifySupabaseUser(authHeader: string | null): Promise<boolean> {
   return resp.ok;
 }
 
-async function getGoogleAccessToken(): Promise<string> {
-  const clientId = Deno.env.get("GDRIVE_CLIENT_ID") ?? "";
-  const clientSecret = Deno.env.get("GDRIVE_CLIENT_SECRET") ?? "";
-  const refreshToken = Deno.env.get("GDRIVE_REFRESH_TOKEN") ?? "";
-
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new Error(
-      "Missing Google Drive secrets (GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN).",
-    );
-  }
-
+async function getGoogleAccessToken(account: DriveAccountConfig): Promise<string> {
   const body = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
+    client_id: account.client_id,
+    client_secret: account.client_secret,
+    refresh_token: account.refresh_token,
     grant_type: "refresh_token",
   });
 
@@ -98,6 +190,18 @@ async function findChildFolder(
   const data = await resp.json().catch(() => ({}));
   const files = Array.isArray(data.files) ? data.files : [];
   return files.length > 0 && files[0].id ? String(files[0].id) : null;
+}
+
+async function folderHasChildren(accessToken: string, folderId: string): Promise<boolean> {
+  const q = `'${escapeDriveQuery(folderId)}' in parents and trashed=false`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`;
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!resp.ok) return true; // Conservative: assume non-empty if check fails
+  const data = await resp.json().catch(() => ({}));
+  const files = Array.isArray(data.files) ? data.files : [];
+  return files.length > 0;
 }
 
 async function createChildFolder(
@@ -155,6 +259,79 @@ async function ensureFolderPath(
   return currentParent;
 }
 
+async function fetchAccountQuota(account: DriveAccountConfig) {
+  try {
+    const accessToken = await getGoogleAccessToken(account);
+    const aboutResp = await fetch(
+      "https://www.googleapis.com/drive/v3/about?fields=storageQuota,user(displayName,emailAddress)",
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    );
+    const aboutData = await aboutResp.json().catch(() => ({}));
+    if (!aboutResp.ok) {
+      return {
+        id: account.id,
+        label: account.label,
+        root_folder_name: "",
+        account_name: "",
+        account_email: "",
+        used_bytes: 0,
+        limit_bytes: 0,
+        free_bytes: 0,
+        ok: false,
+        error: `Google Drive quota check failed (${aboutResp.status})`,
+      };
+    }
+
+    let rootFolderName = "";
+    if (account.root_folder_id) {
+      const folderResp = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(account.root_folder_id)}?fields=id,name`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
+      );
+      if (folderResp.ok) {
+        const folderData = await folderResp.json().catch(() => ({}));
+        rootFolderName = String(folderData.name || "");
+      }
+    }
+
+    const q = aboutData.storageQuota || {};
+    const u = aboutData.user || {};
+    const usedBytes = Number(q.usage || 0);
+    const limitBytes = Number(q.limit || 15 * 1024 * 1024 * 1024);
+    const freeBytes = Math.max(0, limitBytes - usedBytes);
+
+    return {
+      id: account.id,
+      label: rootFolderName || account.label,
+      root_folder_name: rootFolderName,
+      account_name: String(u.displayName || ""),
+      account_email: String(u.emailAddress || ""),
+      used_bytes: usedBytes,
+      limit_bytes: limitBytes,
+      free_bytes: freeBytes,
+      ok: true,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      id: account.id,
+      label: account.label,
+      root_folder_name: "",
+      account_name: "",
+      account_email: "",
+      used_bytes: 0,
+      limit_bytes: 0,
+      free_bytes: 0,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
@@ -165,7 +342,6 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    // 1. Verify the caller is a signed-in Drive Vault user
     const isAuthed = await verifySupabaseUser(req.headers.get("Authorization"));
     if (!isAuthed) {
       return jsonResp(401, { error: "Unauthorized. Please sign in to Drive Vault." });
@@ -176,33 +352,61 @@ Deno.serve(async (req: Request) => {
       return jsonResp(400, { error: "Missing 'action' in JSON body." });
     }
 
-    const accessToken = await getGoogleAccessToken();
-    const rawRoot = (Deno.env.get("GDRIVE_ROOT_FOLDER_ID") ?? "").trim();
-    const rootFolderId = rawRoot
-      .replace(/^.*\/folders\//, "")
-      .split("?")[0]
-      .split("/")[0]
-      .trim();
+    const accounts = loadDriveAccounts();
+    if (!accounts.length) {
+      return jsonResp(500, {
+        error: "No Google Drive accounts configured in Supabase Edge Function Secrets.",
+      });
+    }
 
-    // 2. Action: ensure/create a folder (or nested folder path) on Google Drive
+    // 1. List live quotas & names for ALL configured Google Drive accounts
+    if (payload.action === "list-quotas") {
+      const results = await Promise.all(accounts.map((acc) => fetchAccountQuota(acc)));
+      return jsonResp(200, { accounts: results });
+    }
+
+    // Backward-compatible single-account quota / info
+    if (payload.action === "quota" || payload.action === "info") {
+      const target = findAccount(accounts, payload.account_id);
+      if (!target) {
+        return jsonResp(404, { error: `Google Drive account '${payload.account_id}' not found.` });
+      }
+      const q = await fetchAccountQuota(target);
+      if (!q.ok) {
+        return jsonResp(502, { error: q.error || "Quota check failed." });
+      }
+      return jsonResp(200, q as unknown as Record<string, unknown>);
+    }
+
+    // 2. Create / ensure a folder on a specific account
     if (payload.action === "create-folder") {
+      const target = findAccount(accounts, payload.account_id);
+      if (!target) {
+        return jsonResp(404, { error: `Google Drive account '${payload.account_id}' not found.` });
+      }
       const folderPath = String(payload.folder_path || "").trim();
       if (!folderPath) {
         return jsonResp(400, { error: "Missing 'folder_path'." });
       }
-      const folderId = await ensureFolderPath(accessToken, rootFolderId, folderPath);
-      return jsonResp(200, { folder_id: folderId });
+      const accessToken = await getGoogleAccessToken(target);
+      const folderId = await ensureFolderPath(accessToken, target.root_folder_id, folderPath);
+      return jsonResp(200, { folder_id: folderId, account_id: target.id });
     }
 
-    // 3. Action: start a Google Drive resumable upload session inside the matching folder
+    // 3. Start a resumable upload session on a specific Google Drive account
     if (payload.action === "create-upload-url") {
+      const target = findAccount(accounts, payload.account_id);
+      if (!target) {
+        return jsonResp(404, { error: `Google Drive account '${payload.account_id}' not found.` });
+      }
       const fileName = String(payload.file_name || "file");
       const folderPath = String(payload.folder_path || "").trim();
       const contentType = String(payload.content_type || "application/octet-stream");
+      const accessToken = await getGoogleAccessToken(target);
 
       const targetParentId = folderPath
-        ? await ensureFolderPath(accessToken, rootFolderId, folderPath)
-        : rootFolderId;
+        ? await ensureFolderPath(accessToken, target.root_folder_id, folderPath)
+        : target.root_folder_id;
 
       const metadata: Record<string, unknown> = { name: fileName };
       if (targetParentId) {
@@ -224,8 +428,11 @@ Deno.serve(async (req: Request) => {
 
       if (!initResp.ok) {
         const errText = await initResp.text();
-        return jsonResp(502, {
+        const quotaExceeded =
+          errText.includes("storageQuotaExceeded") || errText.includes("quotaExceeded");
+        return jsonResp(quotaExceeded ? 507 : initResp.status, {
           error: `Google Drive upload init failed (${initResp.status}): ${errText}`,
+          quota_exceeded: quotaExceeded,
         });
       }
 
@@ -233,16 +440,20 @@ Deno.serve(async (req: Request) => {
       if (!uploadUrl) {
         return jsonResp(502, { error: "Google Drive did not return a resumable upload URL." });
       }
-      return jsonResp(200, { upload_url: uploadUrl });
+      return jsonResp(200, { upload_url: uploadUrl, account_id: target.id });
     }
 
-    // 4. Action: download file bytes by Google Drive file ID
+    // 4. Download file bytes from its specific Google Drive account
     if (payload.action === "download") {
+      const target = findAccount(accounts, payload.account_id);
+      if (!target) {
+        return jsonResp(404, { error: `Google Drive account '${payload.account_id}' not found.` });
+      }
       const fileId = String(payload.file_id || "").trim();
       if (!fileId) {
         return jsonResp(400, { error: "Missing 'file_id'." });
       }
-
+      const accessToken = await getGoogleAccessToken(target);
       const dlResp = await fetch(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
         {
@@ -266,13 +477,34 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 5. Action: delete one or more Google Drive files
+    // 5. Delete files across one or multiple accounts
     if (payload.action === "delete") {
-      const ids: string[] = Array.isArray(payload.file_ids)
-        ? payload.file_ids.map((x: unknown) => String(x)).filter(Boolean)
-        : [];
+      const items: Array<{ account_id?: string; file_id: string }> = Array.isArray(payload.items)
+        ? payload.items
+        : Array.isArray(payload.file_ids)
+          ? payload.file_ids.map((id: unknown) => ({
+              account_id: payload.account_id || "1",
+              file_id: String(id),
+            }))
+          : [];
+
+      const tokenCache = new Map<string, string>();
       let deleted = 0;
-      for (const fileId of ids) {
+
+      for (const item of items) {
+        const fileId = String(item.file_id || "").trim();
+        if (!fileId) continue;
+        const target = findAccount(accounts, item.account_id);
+        if (!target) continue;
+        let accessToken = tokenCache.get(target.id);
+        if (!accessToken) {
+          try {
+            accessToken = await getGoogleAccessToken(target);
+            tokenCache.set(target.id, accessToken);
+          } catch {
+            continue;
+          }
+        }
         const delResp = await fetch(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
           {
@@ -287,62 +519,47 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { deleted });
     }
 
-    // 6. Action: delete a folder from Google Drive root
+    // 6. Delete a folder on a specific account (or all accounts when account_id === "*")
+    // Supports only_if_empty: true for safe empty-folder cleanup during migration!
     if (payload.action === "delete-folder") {
       const folderName = String(payload.folder_name || "").trim();
       if (!folderName) {
         return jsonResp(400, { error: "Missing 'folder_name'." });
       }
-      const folderId = await findChildFolder(accessToken, rootFolderId, folderName);
-      if (folderId) {
-        await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}`, {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-      }
-      return jsonResp(200, { deleted: Boolean(folderId) });
-    }
+      const onlyIfEmpty = Boolean(payload.only_if_empty);
+      const targets =
+        payload.account_id === "*"
+          ? accounts
+          : (() => {
+              const found = findAccount(accounts, payload.account_id);
+              return found ? [found] : [];
+            })();
 
-    // 7. Action: read live Google Drive storage quota + Drive folder/account name
-    if (payload.action === "quota" || payload.action === "info") {
-      const aboutResp = await fetch(
-        "https://www.googleapis.com/drive/v3/about?fields=storageQuota,user(displayName,emailAddress)",
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        },
-      );
-      const aboutData = await aboutResp.json().catch(() => ({}));
-      if (!aboutResp.ok) {
-        return jsonResp(502, {
-          error: `Google Drive quota check failed (${aboutResp.status}): ${JSON.stringify(aboutData)}`,
-        });
-      }
-
-      let rootFolderName = "";
-      if (rootFolderId) {
-        const folderResp = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rootFolderId)}?fields=id,name`,
-          {
-            headers: { Authorization: `Bearer ${accessToken}` },
-          },
-        );
-        if (folderResp.ok) {
-          const folderData = await folderResp.json().catch(() => ({}));
-          rootFolderName = String(folderData.name || "");
+      let deletedCount = 0;
+      for (const target of targets) {
+        try {
+          const accessToken = await getGoogleAccessToken(target);
+          const folderId = await findChildFolder(accessToken, target.root_folder_id, folderName);
+          if (!folderId) continue;
+          if (onlyIfEmpty) {
+            const hasKids = await folderHasChildren(accessToken, folderId);
+            if (hasKids) continue;
+          }
+          const delResp = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${accessToken}` },
+            },
+          );
+          if (delResp.ok || delResp.status === 404) {
+            deletedCount += 1;
+          }
+        } catch {
+          // Continue cleaning other accounts
         }
       }
-
-      const q = aboutData.storageQuota || {};
-      const u = aboutData.user || {};
-      const usedBytes = Number(q.usage || 0);
-      const limitBytes = Number(q.limit || 15 * 1024 * 1024 * 1024);
-      return jsonResp(200, {
-        used_bytes: usedBytes,
-        limit_bytes: limitBytes,
-        root_folder_name: rootFolderName,
-        account_name: String(u.displayName || ""),
-        account_email: String(u.emailAddress || ""),
-      });
+      return jsonResp(200, { deleted: deletedCount });
     }
 
     return jsonResp(400, { error: `Unknown action: ${payload.action}` });

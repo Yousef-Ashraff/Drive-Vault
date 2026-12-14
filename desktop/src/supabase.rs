@@ -39,17 +39,161 @@ pub struct SupabaseSession {
 }
 
 #[derive(Debug, Clone, Default)]
-struct GDriveInfo {
+struct GDriveAccountInfo {
+    id: String,
+    label: String,
     root_folder_name: String,
     account_name: String,
     account_email: String,
+    used_bytes: u64,
+    limit_bytes: u64,
+    free_bytes: u64,
+    ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageTarget {
+    GDrive { account_id: String, file_id: String },
+    Supabase { key: String },
+}
+
+pub fn parse_storage_key(storage_key: &str) -> StorageTarget {
+    if let Some(rest) = storage_key.strip_prefix("gdrive:") {
+        if let Some((acc_id, file_id)) = rest.split_once(':') {
+            if !acc_id.is_empty() && !file_id.is_empty() {
+                return StorageTarget::GDrive {
+                    account_id: acc_id.to_string(),
+                    file_id: file_id.to_string(),
+                };
+            }
+        }
+        return StorageTarget::GDrive {
+            account_id: "1".to_string(),
+            file_id: rest.to_string(),
+        };
+    }
+    StorageTarget::Supabase {
+        key: storage_key.to_string(),
+    }
+}
+
+const SAFETY_BUFFER_BYTES: u64 = 5 * 1024 * 1024; // 5 MB safety headroom
+const SUPABASE_FREE_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB Free plan cap
+const UPLOAD_MAX_RETRIES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoolTarget {
+    GDrive { account_id: String, label: String },
+    Supabase,
+}
+
+#[derive(Debug, Clone)]
+struct PoolDrive {
+    id: String,
+    label: String,
+    free_bytes: u64,
+    available: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UploadPool {
+    drives: Vec<PoolDrive>,
+    supabase_free_bytes: u64,
+    supabase_available: bool,
+    supabase_max_file_bytes: Option<u64>,
+    folder_affinity_drive: Option<String>,
+}
+
+impl UploadPool {
+    fn ordered_targets(&self, file_size: u64) -> Vec<PoolTarget> {
+        let needed = file_size.saturating_add(SAFETY_BUFFER_BYTES);
+        let mut targets = Vec::new();
+
+        // Option B: 1. Folder affinity Google Drive first (if available & has space)
+        if let Some(ref aff_id) = self.folder_affinity_drive {
+            if let Some(d) = self.drives.iter().find(|d| &d.id == aff_id) {
+                if d.available && d.free_bytes >= needed {
+                    targets.push(PoolTarget::GDrive {
+                        account_id: d.id.clone(),
+                        label: d.label.clone(),
+                    });
+                }
+            }
+        }
+
+        // Option B: 2. Remaining Google Drive accounts with space
+        for d in &self.drives {
+            if Some(&d.id) == self.folder_affinity_drive.as_ref() {
+                continue;
+            }
+            if d.available && d.free_bytes >= needed {
+                targets.push(PoolTarget::GDrive {
+                    account_id: d.id.clone(),
+                    label: d.label.clone(),
+                });
+            }
+        }
+
+        // Option B: 3. Supabase Storage as final fallback
+        let fits_sb_cap = self
+            .supabase_max_file_bytes
+            .map(|cap| file_size <= cap)
+            .unwrap_or(true);
+        if self.supabase_available && fits_sb_cap && self.supabase_free_bytes >= needed {
+            targets.push(PoolTarget::Supabase);
+        }
+
+        targets
+    }
+
+    fn record_success(&mut self, target: &PoolTarget, file_size: u64) {
+        match target {
+            PoolTarget::GDrive { account_id, .. } => {
+                if let Some(d) = self.drives.iter_mut().find(|d| &d.id == account_id) {
+                    d.free_bytes = d.free_bytes.saturating_sub(file_size);
+                }
+                if self.folder_affinity_drive.is_none() {
+                    self.folder_affinity_drive = Some(account_id.clone());
+                }
+            }
+            PoolTarget::Supabase => {
+                self.supabase_free_bytes = self.supabase_free_bytes.saturating_sub(file_size);
+            }
+        }
+    }
+
+    fn mark_unavailable(&mut self, target: &PoolTarget) {
+        match target {
+            PoolTarget::GDrive { account_id, .. } => {
+                if let Some(d) = self.drives.iter_mut().find(|d| &d.id == account_id) {
+                    d.available = false;
+                }
+            }
+            PoolTarget::Supabase => {
+                self.supabase_available = false;
+            }
+        }
+    }
+
+    fn first_available_drive_id(&self) -> Option<String> {
+        self.drives
+            .iter()
+            .find(|d| d.available && d.free_bytes > SAFETY_BUFFER_BYTES)
+            .map(|d| d.id.clone())
+    }
+}
+
+#[derive(Debug)]
+enum UploadAttemptError {
+    Permanent(String),
+    Transient(String),
 }
 
 pub struct SupabaseBackend {
     pub config: SupabaseConfig,
     http: Client,
     sessions: Mutex<HashMap<String, SupabaseSession>>,
-    gdrive_info: Mutex<Option<GDriveInfo>>,
+    gdrive_accounts: Mutex<Vec<GDriveAccountInfo>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,7 +426,7 @@ impl SupabaseBackend {
             config,
             http,
             sessions: Mutex::new(HashMap::new()),
-            gdrive_info: Mutex::new(None),
+            gdrive_accounts: Mutex::new(Vec::new()),
         }
     }
 
@@ -695,50 +839,135 @@ impl SupabaseBackend {
         format!("{}/functions/v1/gdrive-proxy", self.config.url)
     }
 
-    fn fetch_gdrive_info(&self, token: &str) -> GDriveInfo {
-        if let Some(cached) = self.gdrive_info.lock().unwrap().clone() {
-            return cached;
+    fn parse_gdrive_account_json(v: &Value) -> GDriveAccountInfo {
+        let id = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("1")
+            .trim()
+            .to_string();
+        let root_folder_name = v
+            .get("root_folder_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let label = v
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let used_bytes = v.get("used_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+        let limit_bytes = v
+            .get("limit_bytes")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(15 * 1024 * 1024 * 1024);
+        let free_bytes = v
+            .get("free_bytes")
+            .and_then(|x| x.as_u64())
+            .unwrap_or_else(|| limit_bytes.saturating_sub(used_bytes));
+        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+        GDriveAccountInfo {
+            id: if id.is_empty() { "1".into() } else { id },
+            label: if !root_folder_name.is_empty() {
+                root_folder_name.clone()
+            } else if !label.is_empty() {
+                label
+            } else {
+                "Google Drive".into()
+            },
+            root_folder_name,
+            account_name: v
+                .get("account_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            account_email: v
+                .get("account_email")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            used_bytes,
+            limit_bytes,
+            free_bytes,
+            ok,
         }
-        let mut info = GDriveInfo::default();
+    }
+
+    fn fetch_gdrive_accounts(&self, token: &str, force_refresh: bool) -> Vec<GDriveAccountInfo> {
+        if !force_refresh {
+            let cached = self.gdrive_accounts.lock().unwrap().clone();
+            if !cached.is_empty() {
+                return cached;
+            }
+        }
+
+        // Try new multi-account list-quotas endpoint first
         if let Ok(resp) = self
             .http
             .post(self.gdrive_proxy_url())
             .header("apikey", &self.config.anon_key)
             .header("Authorization", format!("Bearer {token}"))
-            .json(&json!({ "action": "info" }))
+            .json(&json!({ "action": "list-quotas" }))
             .send()
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>() {
-                    info.root_folder_name = v
-                        .get("root_folder_name")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    info.account_name = v
-                        .get("account_name")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    info.account_email = v
-                        .get("account_email")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    *self.gdrive_info.lock().unwrap() = Some(info.clone());
+                    if let Some(arr) = v.get("accounts").and_then(|x| x.as_array()) {
+                        let list: Vec<GDriveAccountInfo> =
+                            arr.iter().map(Self::parse_gdrive_account_json).collect();
+                        if !list.is_empty() {
+                            *self.gdrive_accounts.lock().unwrap() = list.clone();
+                            return list;
+                        }
+                    }
                 }
             }
         }
-        info
+
+        // Fallback for older single-account gdrive-proxy deployments
+        if let Ok(resp) = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "action": "quota" }))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>() {
+                    let info = Self::parse_gdrive_account_json(&v);
+                    let list = vec![info];
+                    *self.gdrive_accounts.lock().unwrap() = list.clone();
+                    return list;
+                }
+            }
+        }
+
+        self.gdrive_accounts.lock().unwrap().clone()
     }
 
-    fn format_gdrive_label(&self, info: &GDriveInfo) -> String {
+    fn find_cached_account(&self, token: &str, account_id: &str) -> GDriveAccountInfo {
+        let accounts = self.fetch_gdrive_accounts(token, false);
+        accounts
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .unwrap_or_else(|| GDriveAccountInfo {
+                id: account_id.to_string(),
+                label: format!("Google Drive #{account_id}"),
+                ..Default::default()
+            })
+    }
+
+    fn format_gdrive_label(&self, info: &GDriveAccountInfo) -> String {
         let mut parts = Vec::new();
         if !info.root_folder_name.is_empty() {
             parts.push(info.root_folder_name.clone());
+        } else if !info.label.is_empty() && info.label != "Google Drive" {
+            parts.push(info.label.clone());
         }
         if !info.account_name.is_empty() && !info.account_email.is_empty() {
             parts.push(format!("{} <{}>", info.account_name, info.account_email));
@@ -748,21 +977,94 @@ impl SupabaseBackend {
             parts.push(info.account_name.clone());
         }
         if parts.is_empty() {
-            "Google Drive".into()
+            format!("Google Drive #{}", info.id)
         } else {
             format!("Google Drive ({})", parts.join(" — "))
         }
     }
 
-    fn format_gdrive_path(&self, info: &GDriveInfo, rel: &str) -> String {
-        if info.root_folder_name.is_empty() {
-            format!("Google Drive / {rel}")
+    fn format_gdrive_path(&self, info: &GDriveAccountInfo, rel: &str) -> String {
+        let root = if !info.root_folder_name.is_empty() {
+            info.root_folder_name.as_str()
+        } else if !info.label.is_empty() {
+            info.label.as_str()
         } else {
-            format!("Google Drive / {} / {rel}", info.root_folder_name)
+            ""
+        };
+        if root.is_empty() {
+            format!("Google Drive #{} / {rel}", info.id)
+        } else {
+            format!("Google Drive / {root} / {rel}")
         }
     }
 
-    fn gdrive_ensure_folder(&self, token: &str, folder_path: &str) -> Result<(), String> {
+    fn detect_folder_affinity(existing_files: &[SbFileRow]) -> Option<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for f in existing_files {
+            if let StorageTarget::GDrive { account_id, .. } = parse_storage_key(&f.storage_key) {
+                *counts.entry(account_id).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(id, _)| id)
+    }
+
+    fn prefetch_upload_pool(
+        &self,
+        token: &str,
+        folder_affinity_drive: Option<String>,
+    ) -> UploadPool {
+        let all_files = self.fetch_all_files(token).unwrap_or_default();
+        let sb_used: u64 = all_files
+            .iter()
+            .filter(|f| matches!(parse_storage_key(&f.storage_key), StorageTarget::Supabase { .. }))
+            .map(|f| f.size_bytes.max(0) as u64)
+            .sum();
+        let sb_free = self.config.storage_limit_bytes.saturating_sub(sb_used);
+        let sb_max_file = if self.config.storage_limit_bytes <= 2 * 1024 * 1024 * 1024 {
+            Some(SUPABASE_FREE_MAX_FILE_BYTES)
+        } else {
+            None
+        };
+
+        let drives = if self.config.storage_provider == "gdrive" {
+            self.fetch_gdrive_accounts(token, true)
+                .into_iter()
+                .map(|a| {
+                    let display = if !a.root_folder_name.is_empty() {
+                        format!("Google Drive #{} ({})", a.id, a.root_folder_name)
+                    } else {
+                        format!("Google Drive #{}", a.id)
+                    };
+                    PoolDrive {
+                        id: a.id,
+                        label: display,
+                        free_bytes: a.free_bytes,
+                        available: a.ok,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        UploadPool {
+            drives,
+            supabase_free_bytes: sb_free,
+            supabase_available: true,
+            supabase_max_file_bytes: sb_max_file,
+            folder_affinity_drive,
+        }
+    }
+
+    fn gdrive_ensure_folder(
+        &self,
+        token: &str,
+        account_id: &str,
+        folder_path: &str,
+    ) -> Result<(), String> {
         let resp = self
             .http
             .post(self.gdrive_proxy_url())
@@ -770,6 +1072,7 @@ impl SupabaseBackend {
             .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "action": "create-folder",
+                "account_id": account_id,
                 "folder_path": folder_path
             }))
             .send()
@@ -782,7 +1085,13 @@ impl SupabaseBackend {
         Ok(())
     }
 
-    fn gdrive_delete_folder(&self, token: &str, folder_name: &str) {
+    fn gdrive_delete_folder(
+        &self,
+        token: &str,
+        account_id: &str,
+        folder_name: &str,
+        only_if_empty: bool,
+    ) {
         let _ = self
             .http
             .post(self.gdrive_proxy_url())
@@ -790,21 +1099,59 @@ impl SupabaseBackend {
             .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "action": "delete-folder",
-                "folder_name": folder_name
+                "account_id": account_id,
+                "folder_name": folder_name,
+                "only_if_empty": only_if_empty
             }))
             .send();
     }
 
-    fn gdrive_upload_file(
+    fn cleanup_empty_folder_on_other_drives(
         &self,
         token: &str,
+        folder_name: &str,
+        keep_account_id: Option<&str>,
+    ) {
+        let accounts = self.fetch_gdrive_accounts(token, false);
+        for acc in accounts {
+            if Some(acc.id.as_str()) == keep_account_id {
+                continue;
+            }
+            self.gdrive_delete_folder(token, &acc.id, folder_name, true);
+        }
+    }
+
+    fn classify_http_error(status: u16, msg: String) -> UploadAttemptError {
+        let lower = msg.to_lowercase();
+        let is_permanent = status == 400
+            || status == 401
+            || status == 403
+            || status == 404
+            || status == 413
+            || status == 507
+            || lower.contains("storagequotaexceeded")
+            || lower.contains("quotaexceeded")
+            || lower.contains("quota_exceeded")
+            || lower.contains("invalid_grant")
+            || lower.contains("payload too large")
+            || lower.contains("maximum allowed size");
+        if is_permanent {
+            UploadAttemptError::Permanent(msg)
+        } else {
+            UploadAttemptError::Transient(msg)
+        }
+    }
+
+    fn gdrive_upload_file_attempt(
+        &self,
+        token: &str,
+        account_id: &str,
         local_path: &Path,
         file_name: &str,
         folder_path: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, UploadAttemptError> {
         let content_type = guess_content_type(file_name);
 
-        // 1. Ask Edge Function to open a Google Drive resumable upload session inside folder_path
         let init_resp = self
             .http
             .post(self.gdrive_proxy_url())
@@ -812,64 +1159,72 @@ impl SupabaseBackend {
             .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "action": "create-upload-url",
+                "account_id": account_id,
                 "file_name": file_name,
                 "folder_path": folder_path,
                 "content_type": content_type
             }))
             .send()
-            .map_err(|e| format!("Google Drive proxy network error: {e}"))?;
+            .map_err(|e| UploadAttemptError::Transient(format!("Connection error: {e}")))?;
 
         let init_status = init_resp.status().as_u16();
         let init_text = init_resp.text().unwrap_or_default();
         if init_status >= 400 {
-            return Err(parse_supabase_error(&init_text, init_status));
+            return Err(Self::classify_http_error(
+                init_status,
+                parse_supabase_error(&init_text, init_status),
+            ));
         }
 
         let init_json: Value = serde_json::from_str(&init_text)
-            .map_err(|_| "Invalid response from gdrive-proxy.".to_string())?;
+            .map_err(|_| UploadAttemptError::Transient("Invalid response from gdrive-proxy.".into()))?;
         let upload_url = init_json
             .get("upload_url")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing upload_url from gdrive-proxy.".to_string())?;
+            .ok_or_else(|| {
+                UploadAttemptError::Transient("Missing upload_url from gdrive-proxy.".into())
+            })?;
 
-        // 2. Upload file bytes directly to Google Drive resumable session URL
-        let bytes =
-            fs::read(local_path).map_err(|e| format!("Failed to read '{}': {e}", file_name))?;
+        let bytes = fs::read(local_path)
+            .map_err(|e| UploadAttemptError::Permanent(format!("Failed to read '{}': {e}", file_name)))?;
         let put_resp = self
             .http
             .put(upload_url)
             .header("Content-Type", content_type)
             .body(bytes)
             .send()
-            .map_err(|e| format!("Google Drive upload error: {e}"))?;
+            .map_err(|e| UploadAttemptError::Transient(format!("Upload connection error: {e}")))?;
 
         let put_status = put_resp.status().as_u16();
         let put_text = put_resp.text().unwrap_or_default();
         if put_status >= 400 {
-            return Err(format!(
-                "Google Drive upload failed (HTTP {put_status}): {put_text}"
+            return Err(Self::classify_http_error(
+                put_status,
+                format!("Google Drive upload failed (HTTP {put_status}): {put_text}"),
             ));
         }
 
         let put_json: Value = serde_json::from_str(&put_text)
-            .map_err(|_| "Unexpected response from Google Drive upload.".to_string())?;
+            .map_err(|_| UploadAttemptError::Transient("Unexpected response from Google Drive.".into()))?;
         let file_id = put_json
             .get("id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Google Drive did not return a file ID.".to_string())?;
+            .ok_or_else(|| {
+                UploadAttemptError::Transient("Google Drive did not return a file ID.".into())
+            })?;
 
-        Ok(format!("gdrive:{file_id}"))
+        Ok(format!("gdrive:{account_id}:{file_id}"))
     }
 
-    fn storage_upload_file(
+    fn supabase_upload_file_attempt(
         &self,
         token: &str,
         storage_key: &str,
         local_path: &Path,
         file_name: &str,
-    ) -> Result<(), String> {
-        let bytes =
-            fs::read(local_path).map_err(|e| format!("Failed to read '{}': {e}", file_name))?;
+    ) -> Result<(), UploadAttemptError> {
+        let bytes = fs::read(local_path)
+            .map_err(|e| UploadAttemptError::Permanent(format!("Failed to read '{}': {e}", file_name)))?;
         let resp = self
             .http
             .post(format!(
@@ -882,74 +1237,84 @@ impl SupabaseBackend {
             .header("x-upsert", "true")
             .body(bytes)
             .send()
-            .map_err(|e| format!("Storage upload network error: {e}"))?;
+            .map_err(|e| UploadAttemptError::Transient(format!("Supabase connection error: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status >= 400 {
-            return Err(parse_supabase_error(&text, status));
+            return Err(Self::classify_http_error(
+                status,
+                parse_supabase_error(&text, status),
+            ));
         }
         Ok(())
     }
 
     fn storage_download_bytes(&self, token: &str, storage_key: &str) -> Result<Vec<u8>, String> {
-        if let Some(gdrive_id) = storage_key.strip_prefix("gdrive:") {
-            let resp = self
-                .http
-                .post(self.gdrive_proxy_url())
-                .header("apikey", &self.config.anon_key)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&json!({
-                    "action": "download",
-                    "file_id": gdrive_id
-                }))
-                .send()
-                .map_err(|e| format!("Google Drive download network error: {e}"))?;
-            let status = resp.status().as_u16();
-            if status >= 400 {
-                let text = resp.text().unwrap_or_default();
-                return Err(parse_supabase_error(&text, status));
+        match parse_storage_key(storage_key) {
+            StorageTarget::GDrive { account_id, file_id } => {
+                let resp = self
+                    .http
+                    .post(self.gdrive_proxy_url())
+                    .header("apikey", &self.config.anon_key)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .json(&json!({
+                        "action": "download",
+                        "account_id": account_id,
+                        "file_id": file_id
+                    }))
+                    .send()
+                    .map_err(|e| format!("Google Drive download network error: {e}"))?;
+                let status = resp.status().as_u16();
+                if status >= 400 {
+                    let text = resp.text().unwrap_or_default();
+                    return Err(parse_supabase_error(&text, status));
+                }
+                resp.bytes()
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("Failed to read Google Drive bytes: {e}"))
             }
-            return resp
-                .bytes()
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("Failed to read Google Drive bytes: {e}"));
+            StorageTarget::Supabase { key } => {
+                let resp = self
+                    .http
+                    .get(format!(
+                        "{}/storage/v1/object/{}/{}",
+                        self.config.url, self.config.bucket, key
+                    ))
+                    .header("apikey", &self.config.anon_key)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .send()
+                    .map_err(|e| format!("Storage download network error: {e}"))?;
+                let status = resp.status().as_u16();
+                if status >= 400 {
+                    let text = resp.text().unwrap_or_default();
+                    return Err(parse_supabase_error(&text, status));
+                }
+                resp.bytes()
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("Failed to read downloaded bytes: {e}"))
+            }
         }
-
-        let resp = self
-            .http
-            .get(format!(
-                "{}/storage/v1/object/{}/{}",
-                self.config.url, self.config.bucket, storage_key
-            ))
-            .header("apikey", &self.config.anon_key)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .map_err(|e| format!("Storage download network error: {e}"))?;
-        let status = resp.status().as_u16();
-        if status >= 400 {
-            let text = resp.text().unwrap_or_default();
-            return Err(parse_supabase_error(&text, status));
-        }
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("Failed to read downloaded bytes: {e}"))
     }
 
     fn storage_delete_keys(&self, token: &str, keys: &[String]) {
         if keys.is_empty() {
             return;
         }
-        let mut gdrive_ids = Vec::new();
+        let mut gdrive_items = Vec::new();
         let mut sb_keys = Vec::new();
         for k in keys {
-            if let Some(gid) = k.strip_prefix("gdrive:") {
-                gdrive_ids.push(gid.to_string());
-            } else {
-                sb_keys.push(k.clone());
+            match parse_storage_key(k) {
+                StorageTarget::GDrive { account_id, file_id } => {
+                    gdrive_items.push(json!({
+                        "account_id": account_id,
+                        "file_id": file_id
+                    }));
+                }
+                StorageTarget::Supabase { key } => sb_keys.push(key),
             }
         }
 
-        if !gdrive_ids.is_empty() {
+        if !gdrive_items.is_empty() {
             let _ = self
                 .http
                 .post(self.gdrive_proxy_url())
@@ -957,7 +1322,7 @@ impl SupabaseBackend {
                 .header("Authorization", format!("Bearer {token}"))
                 .json(&json!({
                     "action": "delete",
-                    "file_ids": gdrive_ids
+                    "items": gdrive_items
                 }))
                 .send();
         }
@@ -1074,13 +1439,16 @@ impl SupabaseBackend {
 
         let mut sb_used_bytes: u64 = 0;
         let mut sb_file_count: usize = 0;
-        let mut gd_file_count: usize = 0;
+        let mut gd_counts: HashMap<String, usize> = HashMap::new();
         for f in &files {
-            if f.storage_key.starts_with("gdrive:") {
-                gd_file_count += 1;
-            } else {
-                sb_file_count += 1;
-                sb_used_bytes += f.size_bytes.max(0) as u64;
+            match parse_storage_key(&f.storage_key) {
+                StorageTarget::GDrive { account_id, .. } => {
+                    *gd_counts.entry(account_id).or_insert(0) += 1;
+                }
+                StorageTarget::Supabase { .. } => {
+                    sb_file_count += 1;
+                    sb_used_bytes += f.size_bytes.max(0) as u64;
+                }
             }
         }
 
@@ -1096,87 +1464,67 @@ impl SupabaseBackend {
         );
 
         let mut storages: Vec<StorageBreakdown> = Vec::new();
-        let mut gdrive_primary: Option<(u64, u64, String)> = None;
+        let mut gdrive_total_used: u64 = 0;
+        let mut gdrive_total_limit: u64 = 0;
+        let mut gdrive_first_label: Option<String> = None;
+        let mut gdrive_ok_count: usize = 0;
 
-        if self.config.storage_provider == "gdrive" || gd_file_count > 0 {
-            if let Ok(resp) = self
-                .http
-                .post(self.gdrive_proxy_url())
-                .header("apikey", &self.config.anon_key)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&json!({ "action": "quota" }))
-                .send()
-            {
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<Value>() {
-                        let used = v.get("used_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let limit = v
-                            .get("limit_bytes")
-                            .and_then(|x| x.as_u64())
-                            .unwrap_or(15 * 1024 * 1024 * 1024);
-                        let info = GDriveInfo {
-                            root_folder_name: v
-                                .get("root_folder_name")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            account_name: v
-                                .get("account_name")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            account_email: v
-                                .get("account_email")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                        };
-                        if !info.root_folder_name.is_empty() || !info.account_email.is_empty() {
-                            *self.gdrive_info.lock().unwrap() = Some(info.clone());
-                        }
-                        let plan_label = if !info.root_folder_name.is_empty() {
-                            format!("Google Drive ({})", info.root_folder_name)
-                        } else {
-                            "Google Drive Storage".into()
-                        };
-                        let subtitle = if !info.account_name.is_empty()
-                            && !info.account_email.is_empty()
-                        {
-                            format!("{} <{}>", info.account_name, info.account_email)
-                        } else if !info.account_email.is_empty() {
-                            info.account_email.clone()
-                        } else {
-                            "Connected Google Drive".into()
-                        };
-                        storages.push(make_storage_breakdown(
-                            "gdrive",
-                            plan_label.clone(),
-                            subtitle,
-                            !sb_active,
-                            used,
-                            limit,
-                            gd_file_count,
-                        ));
-                        if !sb_active {
-                            gdrive_primary = Some((used, limit, plan_label));
-                        }
-                    }
+        if self.config.storage_provider == "gdrive" || !gd_counts.is_empty() {
+            let accounts = self.fetch_gdrive_accounts(token, true);
+            for acc in &accounts {
+                if !acc.ok {
+                    continue;
                 }
+                gdrive_ok_count += 1;
+                gdrive_total_used += acc.used_bytes;
+                gdrive_total_limit += acc.limit_bytes;
+                let file_count = gd_counts.get(&acc.id).copied().unwrap_or(0);
+                let name = if !acc.root_folder_name.is_empty() {
+                    if accounts.len() > 1 {
+                        format!("Google Drive #{} ({})", acc.id, acc.root_folder_name)
+                    } else {
+                        format!("Google Drive ({})", acc.root_folder_name)
+                    }
+                } else {
+                    format!("Google Drive #{}", acc.id)
+                };
+                if gdrive_first_label.is_none() {
+                    gdrive_first_label = Some(name.clone());
+                }
+                let subtitle = if !acc.account_name.is_empty() && !acc.account_email.is_empty() {
+                    format!("{} <{}>", acc.account_name, acc.account_email)
+                } else if !acc.account_email.is_empty() {
+                    acc.account_email.clone()
+                } else {
+                    "Connected Google Drive".into()
+                };
+                let is_active = !sb_active && acc.free_bytes > SAFETY_BUFFER_BYTES;
+                storages.push(make_storage_breakdown(
+                    format!("gdrive:{}", acc.id),
+                    name,
+                    subtitle,
+                    is_active,
+                    acc.used_bytes,
+                    acc.limit_bytes,
+                    file_count,
+                ));
             }
         }
 
         storages.push(sb_breakdown);
 
-        if let Some((used, limit, plan_label)) = gdrive_primary {
+        if !sb_active && gdrive_ok_count > 0 {
+            let bar_label = if gdrive_ok_count > 1 {
+                format!("Google Drives ({gdrive_ok_count} accounts)")
+            } else {
+                gdrive_first_label.unwrap_or_else(|| "Google Drive Storage".into())
+            };
             return Ok(build_storage_usage(
-                used,
-                limit,
+                gdrive_total_used,
+                gdrive_total_limit,
                 files.len(),
                 folders.len(),
-                plan_label,
+                bar_label,
                 storages,
             ));
         }
@@ -1270,7 +1618,10 @@ impl SupabaseBackend {
             .pop()
             .ok_or_else(|| "Failed to create folder in Supabase.".to_string())?;
         if self.config.storage_provider == "gdrive" {
-            let _ = self.gdrive_ensure_folder(token, &row.name);
+            let pool = self.prefetch_upload_pool(token, None);
+            if let Some(drive_id) = pool.first_available_drive_id() {
+                let _ = self.gdrive_ensure_folder(token, &drive_id, &row.name);
+            }
         }
         self.log_activity(token, "folder", &row.id, "Created folder", actor, "Folder created");
 
@@ -1350,40 +1701,55 @@ impl SupabaseBackend {
         match file_opt {
             None => {
                 let file_rows = self.fetch_folder_files_rows(token, &folder.id)?;
-                let has_gdrive = file_rows.iter().any(|r| r.storage_key.starts_with("gdrive:"));
-                let has_supabase = file_rows
-                    .iter()
-                    .any(|r| !r.storage_key.starts_with("gdrive:"));
-                let is_gdrive_folder =
-                    has_gdrive || (file_rows.is_empty() && self.config.storage_provider == "gdrive");
+                let mut gdrive_ids: Vec<String> = Vec::new();
+                let mut has_supabase = false;
+                for r in &file_rows {
+                    match parse_storage_key(&r.storage_key) {
+                        StorageTarget::GDrive { account_id, .. } => {
+                            if !gdrive_ids.contains(&account_id) {
+                                gdrive_ids.push(account_id);
+                            }
+                        }
+                        StorageTarget::Supabase { .. } => has_supabase = true,
+                    }
+                }
 
-                let (storage_location, full_path) = if is_gdrive_folder && has_supabase {
-                    let info = self.fetch_gdrive_info(token);
-                    (
-                        format!(
-                            "{} & Supabase Storage ({})",
-                            self.format_gdrive_label(&info),
-                            self.config.bucket
-                        ),
-                        format!(
-                            "{}\nSupabase / {} / {}",
-                            self.format_gdrive_path(&info, &folder.name),
-                            self.config.bucket,
-                            folder.name
-                        ),
-                    )
-                } else if is_gdrive_folder {
-                    let info = self.fetch_gdrive_info(token);
-                    (
-                        self.format_gdrive_label(&info),
-                        self.format_gdrive_path(&info, &folder.name),
-                    )
+                let mut location_parts: Vec<String> = Vec::new();
+                let mut path_parts: Vec<String> = Vec::new();
+
+                if file_rows.is_empty() && self.config.storage_provider == "gdrive" {
+                    let accounts = self.fetch_gdrive_accounts(token, false);
+                    if let Some(acc) = accounts
+                        .iter()
+                        .find(|a| a.ok && a.free_bytes > SAFETY_BUFFER_BYTES)
+                        .or_else(|| accounts.first())
+                    {
+                        location_parts.push(self.format_gdrive_label(acc));
+                        path_parts.push(self.format_gdrive_path(acc, &folder.name));
+                    } else {
+                        location_parts.push(format!("Supabase Storage ({})", self.config.bucket));
+                        path_parts.push(format!(
+                            "Supabase / {} / {}",
+                            self.config.bucket, folder.name
+                        ));
+                    }
                 } else {
-                    (
-                        format!("Supabase Storage ({})", self.config.bucket),
-                        format!("Supabase / {} / {}", self.config.bucket, folder.name),
-                    )
-                };
+                    for gid in &gdrive_ids {
+                        let info = self.find_cached_account(token, gid);
+                        location_parts.push(self.format_gdrive_label(&info));
+                        path_parts.push(self.format_gdrive_path(&info, &folder.name));
+                    }
+                    if has_supabase || gdrive_ids.is_empty() {
+                        location_parts.push(format!("Supabase Storage ({})", self.config.bucket));
+                        path_parts.push(format!(
+                            "Supabase / {} / {}",
+                            self.config.bucket, folder.name
+                        ));
+                    }
+                }
+
+                let storage_location = location_parts.join(" & ");
+                let full_path = path_parts.join("\n");
 
                 let files: Vec<FileItem> = file_rows
                     .iter()
@@ -1420,17 +1786,18 @@ impl SupabaseBackend {
             Some(file) => {
                 let size = file.size_bytes.max(0) as u64;
                 let rel_path = format!("{}/{}", folder.name, file.relative_in_folder);
-                let (storage_location, full_path) = if file.storage_key.starts_with("gdrive:") {
-                    let info = self.fetch_gdrive_info(token);
-                    (
-                        self.format_gdrive_label(&info),
-                        self.format_gdrive_path(&info, &rel_path),
-                    )
-                } else {
-                    (
+                let (storage_location, full_path) = match parse_storage_key(&file.storage_key) {
+                    StorageTarget::GDrive { account_id, .. } => {
+                        let info = self.find_cached_account(token, &account_id);
+                        (
+                            self.format_gdrive_label(&info),
+                            self.format_gdrive_path(&info, &rel_path),
+                        )
+                    }
+                    StorageTarget::Supabase { .. } => (
                         format!("Supabase Storage ({})", self.config.bucket),
                         format!("Supabase / {} / {}", self.config.bucket, rel_path),
-                    )
+                    ),
                 };
                 let item = self.file_row_to_item(&folder.name, &file);
                 let activity = self.fetch_activity(token, "file", &file.id);
@@ -1780,7 +2147,8 @@ impl SupabaseBackend {
         })
     }
 
-    fn upload_single_file_record(
+    #[allow(clippy::too_many_arguments)]
+    fn upload_file_with_pipeline(
         &self,
         token: &str,
         folder_id: &str,
@@ -1789,7 +2157,11 @@ impl SupabaseBackend {
         rel_in_folder: &str,
         actor: &str,
         action_label: &str,
-    ) -> Result<String, String> {
+        pool: &mut UploadPool,
+        progress: &ProgressTracker,
+        file_idx: usize,
+        total_files: usize,
+    ) -> Result<(String, PoolTarget), String> {
         let file_name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -1804,24 +2176,127 @@ impl SupabaseBackend {
         let file_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
-        let storage_key = if self.config.storage_provider == "gdrive" {
-            // Preserve nested subfolder structure if rel_in_folder contains subdirectories
-            let rel_parent = Path::new(rel_in_folder)
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .replace('\\', "/");
-            let gdrive_folder_path = if rel_parent.is_empty() {
-                folder_name.to_string()
-            } else {
-                format!("{folder_name}/{rel_parent}")
-            };
-            self.gdrive_upload_file(token, local_file, &file_name, &gdrive_folder_path)?
+        let rel_parent = Path::new(rel_in_folder)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .replace('\\', "/");
+        let gdrive_folder_path = if rel_parent.is_empty() {
+            folder_name.to_string()
         } else {
-            let key = make_storage_key(folder_id, &file_id, &ext);
-            self.storage_upload_file(token, &key, local_file, &file_name)?;
-            key
+            format!("{folder_name}/{rel_parent}")
         };
+
+        let targets = pool.ordered_targets(size_bytes);
+        if targets.is_empty() {
+            return Err(format!(
+                "Not enough free space on any storage to upload '{}' ({}).",
+                file_name,
+                format_size(size_bytes)
+            ));
+        }
+
+        let mut last_err = String::new();
+        let mut uploaded_key: Option<(String, PoolTarget)> = None;
+
+        for target in targets {
+            let target_label = match &target {
+                PoolTarget::GDrive { label, .. } => label.clone(),
+                PoolTarget::Supabase => format!("Supabase Storage ({})", self.config.bucket),
+            };
+
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                if attempt == 1 {
+                    progress.step(
+                        file_idx,
+                        total_files,
+                        format!("{} -> {}", file_name, target_label),
+                    );
+                } else {
+                    progress.step(
+                        file_idx,
+                        total_files,
+                        format!(
+                            "Retry {}/{} for '{}' on {}...",
+                            attempt - 1,
+                            UPLOAD_MAX_RETRIES,
+                            file_name,
+                            target_label
+                        ),
+                    );
+                }
+
+                let attempt_res: Result<String, UploadAttemptError> = match &target {
+                    PoolTarget::GDrive { account_id, .. } => self.gdrive_upload_file_attempt(
+                        token,
+                        account_id,
+                        local_file,
+                        &file_name,
+                        &gdrive_folder_path,
+                    ),
+                    PoolTarget::Supabase => {
+                        let key = make_storage_key(folder_id, &file_id, &ext);
+                        self.supabase_upload_file_attempt(token, &key, local_file, &file_name)
+                            .map(|()| key)
+                    }
+                };
+
+                match attempt_res {
+                    Ok(storage_key) => {
+                        uploaded_key = Some((storage_key, target.clone()));
+                        break;
+                    }
+                    Err(UploadAttemptError::Permanent(e)) => {
+                        last_err = format!("{target_label}: {e}");
+                        pool.mark_unavailable(&target);
+                        progress.step(
+                            file_idx,
+                            total_files,
+                            format!("{} unavailable, trying next storage...", target_label),
+                        );
+                        break;
+                    }
+                    Err(UploadAttemptError::Transient(e)) => {
+                        last_err = format!("{target_label}: {e}");
+                        if attempt <= UPLOAD_MAX_RETRIES {
+                            let delay_secs = 1u64 << (attempt - 1); // 1s, 2s, 4s, 8s, 16s
+                            progress.step(
+                                file_idx,
+                                total_files,
+                                format!(
+                                    "Error on {} (retry {}/{} in {}s)...",
+                                    target_label, attempt, UPLOAD_MAX_RETRIES, delay_secs
+                                ),
+                            );
+                            std::thread::sleep(Duration::from_secs(delay_secs));
+                        } else {
+                            progress.step(
+                                file_idx,
+                                total_files,
+                                format!(
+                                    "{} failed after {} retries, trying next storage...",
+                                    target_label, UPLOAD_MAX_RETRIES
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if uploaded_key.is_some() {
+                break;
+            }
+        }
+
+        let (storage_key, chosen_target) = uploaded_key.ok_or_else(|| {
+            format!(
+                "Upload failed for '{}' on all storages (connection error or storage unavailable — please try again later). Last error: {}",
+                file_name, last_err
+            )
+        })?;
 
         let ins = self.rest_post_unit(
             token,
@@ -1850,6 +2325,7 @@ impl SupabaseBackend {
             return Err(e);
         }
 
+        pool.record_success(&chosen_target, size_bytes);
         self.log_activity(
             token,
             "file",
@@ -1858,7 +2334,7 @@ impl SupabaseBackend {
             actor,
             &format!("In folder '{}'", folder_name),
         );
-        Ok(format!("{folder_name}/{rel_in_folder}"))
+        Ok((format!("{folder_name}/{rel_in_folder}"), chosen_target))
     }
 
     pub fn apply_folder_upload(
@@ -1908,6 +2384,9 @@ impl SupabaseBackend {
                 if existing_opt.is_some() {
                     return Err(format!("Folder '{}' already exists.", folder_name));
                 }
+                progress.step(0, source_files.len(), "Checking storage capacities...");
+                let mut pool = self.prefetch_upload_pool(token, None);
+
                 let mut rows: Vec<SbFolderRow> = self.rest_post(
                     token,
                     "folders",
@@ -1927,15 +2406,18 @@ impl SupabaseBackend {
                     .pop()
                     .ok_or_else(|| "Failed to create folder.".to_string())?;
 
-                if self.config.storage_provider == "gdrive" {
-                    let _ = self.gdrive_ensure_folder(token, &folder.name);
+                if source_files.is_empty() && self.config.storage_provider == "gdrive" {
+                    if let Some(drive_id) = pool.first_available_drive_id() {
+                        let _ = self.gdrive_ensure_folder(token, &drive_id, &folder.name);
+                    }
                 }
 
                 let total = source_files.len();
                 let mut copied_paths = Vec::new();
+                let mut failed_files = Vec::new();
+
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
-                    progress.step(idx, total, rel);
-                    let full_rel = self.upload_single_file_record(
+                    match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
                         &folder.name,
@@ -1943,9 +2425,20 @@ impl SupabaseBackend {
                         rel,
                         actor,
                         "Uploaded file",
-                    )?;
-                    copied_paths.push(full_rel);
-                    progress.step(idx + 1, total, rel);
+                        &mut pool,
+                        progress,
+                        idx,
+                        total,
+                    ) {
+                        Ok((full_rel, _)) => {
+                            copied_paths.push(full_rel);
+                            progress.step(idx + 1, total, rel);
+                        }
+                        Err(err) => {
+                            failed_files.push(format!("{rel} ({err})"));
+                            progress.step(idx + 1, total, format!("Failed: {rel}"));
+                        }
+                    }
                 }
 
                 let copied = copied_paths.len();
@@ -1958,12 +2451,33 @@ impl SupabaseBackend {
                     &format!("Uploaded {} file(s)", copied),
                 );
 
+                if copied == 0 && !failed_files.is_empty() {
+                    return Err(format!(
+                        "Could not upload files in '{}': {}",
+                        folder.name,
+                        failed_files.join("; ")
+                    ));
+                }
+
+                let message = if failed_files.is_empty() {
+                    format!("Uploaded folder '{}' ({} file(s)).", folder.name, copied)
+                } else {
+                    format!(
+                        "Uploaded {}/{} file(s) in '{}'. {} failed (try Add New Files later): {}",
+                        copied,
+                        total,
+                        folder.name,
+                        failed_files.len(),
+                        failed_files.join("; ")
+                    )
+                };
+
                 Ok(FolderUploadResult {
                     folder_name: folder.name.clone(),
                     mode: mode.into(),
                     copied_files: copied,
                     copied_relative_paths: copied_paths,
-                    message: format!("Uploaded folder '{}' ({} file(s)).", folder.name, copied),
+                    message,
                 })
             }
             "replace" => {
@@ -1974,6 +2488,9 @@ impl SupabaseBackend {
                         let keys: Vec<String> =
                             old_files.iter().map(|f| f.storage_key.clone()).collect();
                         self.storage_delete_keys(token, &keys);
+                        if self.config.storage_provider == "gdrive" {
+                            self.gdrive_delete_folder(token, "*", &ex.name, true);
+                        }
                         self.rest_delete(token, "files", &[("folder_id", format!("eq.{}", ex.id))])?;
                         self.rest_patch(
                             token,
@@ -2009,11 +2526,14 @@ impl SupabaseBackend {
                     }
                 };
 
+                progress.step(0, source_files.len(), "Checking storage capacities...");
+                let mut pool = self.prefetch_upload_pool(token, None);
+
                 let total = source_files.len();
                 let mut copied_paths = Vec::new();
+                let mut failed_files = Vec::new();
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
-                    progress.step(idx, total, rel);
-                    let full_rel = self.upload_single_file_record(
+                    match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
                         &folder.name,
@@ -2021,9 +2541,20 @@ impl SupabaseBackend {
                         rel,
                         actor,
                         "Uploaded (folder replaced)",
-                    )?;
-                    copied_paths.push(full_rel);
-                    progress.step(idx + 1, total, rel);
+                        &mut pool,
+                        progress,
+                        idx,
+                        total,
+                    ) {
+                        Ok((full_rel, _)) => {
+                            copied_paths.push(full_rel);
+                            progress.step(idx + 1, total, rel);
+                        }
+                        Err(err) => {
+                            failed_files.push(format!("{rel} ({err})"));
+                            progress.step(idx + 1, total, format!("Failed: {rel}"));
+                        }
+                    }
                 }
 
                 let copied = copied_paths.len();
@@ -2036,21 +2567,36 @@ impl SupabaseBackend {
                     &format!("Replaced with {} file(s)", copied),
                 );
 
+                let message = if failed_files.is_empty() {
+                    format!(
+                        "Replaced folder '{}' with the uploaded folder ({} file(s)).",
+                        folder.name, copied
+                    )
+                } else {
+                    format!(
+                        "Replaced folder '{}': uploaded {}/{} file(s), {} failed: {}",
+                        folder.name,
+                        copied,
+                        total,
+                        failed_files.len(),
+                        failed_files.join("; ")
+                    )
+                };
+
                 Ok(FolderUploadResult {
                     folder_name: folder.name.clone(),
                     mode: mode.into(),
                     copied_files: copied,
                     copied_relative_paths: copied_paths,
-                    message: format!(
-                        "Replaced folder '{}' with the uploaded folder ({} file(s)).",
-                        folder.name, copied
-                    ),
+                    message,
                 })
             }
             "add_new" => {
                 let folder = existing_opt
                     .ok_or_else(|| format!("Folder '{}' not found.", folder_name))?;
                 let existing_files = self.fetch_folder_files_rows(token, &folder.id)?;
+                let was_empty = existing_files.is_empty();
+                let affinity = Self::detect_folder_affinity(&existing_files);
                 let existing_keys: std::collections::HashSet<String> = existing_files
                     .into_iter()
                     .map(|f| f.relative_in_folder.to_lowercase())
@@ -2062,10 +2608,15 @@ impl SupabaseBackend {
                     .collect();
                 let total = to_add.len();
 
+                progress.step(0, total, "Checking storage capacities...");
+                let mut pool = self.prefetch_upload_pool(token, affinity);
+
                 let mut copied_paths = Vec::new();
+                let mut failed_files = Vec::new();
+                let mut cleaned_empty_ghost = false;
+
                 for (idx, (local_path, rel)) in to_add.iter().enumerate() {
-                    progress.step(idx, total, rel);
-                    let full_rel = self.upload_single_file_record(
+                    match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
                         &folder.name,
@@ -2073,9 +2624,34 @@ impl SupabaseBackend {
                         rel,
                         actor,
                         "Uploaded file",
-                    )?;
-                    copied_paths.push(full_rel);
-                    progress.step(idx + 1, total, rel);
+                        &mut pool,
+                        progress,
+                        idx,
+                        total,
+                    ) {
+                        Ok((full_rel, chosen_target)) => {
+                            if was_empty && !cleaned_empty_ghost {
+                                cleaned_empty_ghost = true;
+                                let keep_id = match &chosen_target {
+                                    PoolTarget::GDrive { account_id, .. } => {
+                                        Some(account_id.as_str())
+                                    }
+                                    PoolTarget::Supabase => None,
+                                };
+                                self.cleanup_empty_folder_on_other_drives(
+                                    token,
+                                    &folder.name,
+                                    keep_id,
+                                );
+                            }
+                            copied_paths.push(full_rel);
+                            progress.step(idx + 1, total, rel);
+                        }
+                        Err(err) => {
+                            failed_files.push(format!("{rel} ({err})"));
+                            progress.step(idx + 1, total, format!("Failed: {rel}"));
+                        }
+                    }
                 }
 
                 let copied = copied_paths.len();
@@ -2096,13 +2672,30 @@ impl SupabaseBackend {
                     );
                 }
 
+                if copied == 0 && !failed_files.is_empty() {
+                    return Err(format!(
+                        "Failed to add files to '{}': {}",
+                        folder.name,
+                        failed_files.join("; ")
+                    ));
+                }
+
                 let msg = if copied == 0 {
                     format!(
                         "No new files were added to '{}' (all uploaded file names already exist).",
                         folder.name
                     )
-                } else {
+                } else if failed_files.is_empty() {
                     format!("Added {} new file(s) into folder '{}'.", copied, folder.name)
+                } else {
+                    format!(
+                        "Added {}/{} new file(s) into '{}'. {} failed: {}",
+                        copied,
+                        total,
+                        folder.name,
+                        failed_files.len(),
+                        failed_files.join("; ")
+                    )
                 };
 
                 Ok(FolderUploadResult {
@@ -2146,20 +2739,26 @@ impl SupabaseBackend {
             .ok_or_else(|| format!("Target folder '{}' does not exist.", trimmed))?;
 
         let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
+        let was_empty = existing_rows.is_empty();
+        let affinity = Self::detect_folder_affinity(&existing_rows);
         let mut existing_names: Vec<String> = existing_rows
             .into_iter()
             .map(|f| f.relative_in_folder.to_lowercase())
             .collect();
 
+        progress.step(0, total, "Checking storage capacities...");
+        let mut pool = self.prefetch_upload_pool(token, affinity);
+
         let mut uploaded = Vec::new();
         let mut already_exists = Vec::new();
+        let mut failed_files = Vec::new();
+        let mut cleaned_empty_ghost = false;
 
         for (idx, src) in valid_files.iter().enumerate() {
             let file_name = match src.file_name().and_then(|n| n.to_str()) {
                 Some(n) => n.to_string(),
                 None => continue,
             };
-            progress.step(idx, total, &file_name);
             let lower = file_name.to_lowercase();
             if existing_names.contains(&lower) {
                 already_exists.push(file_name);
@@ -2167,7 +2766,7 @@ impl SupabaseBackend {
                 continue;
             }
 
-            self.upload_single_file_record(
+            match self.upload_file_with_pipeline(
                 token,
                 &folder.id,
                 &folder.name,
@@ -2175,10 +2774,29 @@ impl SupabaseBackend {
                 &file_name,
                 actor,
                 "Uploaded file",
-            )?;
-            existing_names.push(lower);
-            uploaded.push(file_name.clone());
-            progress.step(idx + 1, total, &file_name);
+                &mut pool,
+                progress,
+                idx,
+                total,
+            ) {
+                Ok((_, chosen_target)) => {
+                    if was_empty && !cleaned_empty_ghost {
+                        cleaned_empty_ghost = true;
+                        let keep_id = match &chosen_target {
+                            PoolTarget::GDrive { account_id, .. } => Some(account_id.as_str()),
+                            PoolTarget::Supabase => None,
+                        };
+                        self.cleanup_empty_folder_on_other_drives(token, &folder.name, keep_id);
+                    }
+                    existing_names.push(lower);
+                    uploaded.push(file_name.clone());
+                    progress.step(idx + 1, total, &file_name);
+                }
+                Err(err) => {
+                    failed_files.push(format!("{file_name} ({err})"));
+                    progress.step(idx + 1, total, format!("Failed: {file_name}"));
+                }
+            }
         }
 
         if !uploaded.is_empty() {
@@ -2199,7 +2817,11 @@ impl SupabaseBackend {
             );
         }
 
-        let message = match (uploaded.len(), already_exists.len()) {
+        if uploaded.is_empty() && already_exists.is_empty() && !failed_files.is_empty() {
+            return Err(failed_files.join("; "));
+        }
+
+        let mut message = match (uploaded.len(), already_exists.len()) {
             (0, 0) => "No files selected.".into(),
             (u, 0) => format!("Uploaded {} file(s) into '{}'.", u, folder.name),
             (0, 1) => format!(
@@ -2220,6 +2842,13 @@ impl SupabaseBackend {
                 already_exists.join(", ")
             ),
         };
+        if !failed_files.is_empty() {
+            message.push_str(&format!(
+                " {} file(s) failed: {}",
+                failed_files.len(),
+                failed_files.join("; ")
+            ));
+        }
 
         Ok(FileUploadResult {
             folder_name: folder.name,
@@ -2434,7 +3063,7 @@ impl SupabaseBackend {
                 let keys: Vec<String> = files.iter().map(|f| f.storage_key.clone()).collect();
                 self.storage_delete_keys(token, &keys);
                 if self.config.storage_provider == "gdrive" {
-                    self.gdrive_delete_folder(token, &folder.name);
+                    self.gdrive_delete_folder(token, "*", &folder.name, false);
                 }
                 progress.step(files.len(), total, "Cleaning activity logs...");
 
@@ -2507,5 +3136,93 @@ impl SupabaseBackend {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_storage_key_handles_legacy_multi_gdrive_and_supabase() {
+        assert_eq!(
+            parse_storage_key("gdrive:abc123"),
+            StorageTarget::GDrive {
+                account_id: "1".into(),
+                file_id: "abc123".into(),
+            }
+        );
+        assert_eq!(
+            parse_storage_key("gdrive:2:xyz789"),
+            StorageTarget::GDrive {
+                account_id: "2".into(),
+                file_id: "xyz789".into(),
+            }
+        );
+        assert_eq!(
+            parse_storage_key("folder-uuid/file-uuid.dwg"),
+            StorageTarget::Supabase {
+                key: "folder-uuid/file-uuid.dwg".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn upload_pool_option_b_affinity_and_spillover_trace() {
+        let mb = 1024 * 1024;
+        let file_size = 10 * mb;
+
+        // Drive 1 full, Drive 2 fits exactly 2 files (20 MB + 5 MB safety buffer), Supabase has 1 GB
+        let mut pool = UploadPool {
+            drives: vec![
+                PoolDrive {
+                    id: "1".into(),
+                    label: "Google Drive #1".into(),
+                    free_bytes: 0,
+                    available: true,
+                },
+                PoolDrive {
+                    id: "2".into(),
+                    label: "Google Drive #2".into(),
+                    free_bytes: 25 * mb,
+                    available: true,
+                },
+            ],
+            supabase_free_bytes: 1024 * mb,
+            supabase_available: true,
+            supabase_max_file_bytes: Some(50 * mb),
+            folder_affinity_drive: None,
+        };
+
+        // File 1 -> Drive 1 skipped, lands on Drive 2
+        let t1 = pool.ordered_targets(file_size);
+        assert_eq!(
+            t1[0],
+            PoolTarget::GDrive {
+                account_id: "2".into(),
+                label: "Google Drive #2".into()
+            }
+        );
+        pool.record_success(&t1[0], file_size);
+        assert_eq!(pool.folder_affinity_drive.as_deref(), Some("2"));
+
+        // File 2 -> Drive 2 affinity still fits (15 MB left >= 10 MB + 5 MB)
+        let t2 = pool.ordered_targets(file_size);
+        assert_eq!(
+            t2[0],
+            PoolTarget::GDrive {
+                account_id: "2".into(),
+                label: "Google Drive #2".into()
+            }
+        );
+        pool.record_success(&t2[0], file_size);
+
+        // File 3 -> Drive 2 now has 5 MB left (< 15 MB), spills cleanly to Supabase
+        let t3 = pool.ordered_targets(file_size);
+        assert_eq!(t3, vec![PoolTarget::Supabase]);
+
+        // Oversized 60 MB file rejected by Supabase Free 50 MB cap
+        let t_big = pool.ordered_targets(60 * mb);
+        assert!(t_big.is_empty());
     }
 }
