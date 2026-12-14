@@ -47,6 +47,18 @@ struct SignInReq {
 }
 
 #[derive(Deserialize)]
+struct ForgotPasswordReq {
+    identifier: String,
+}
+
+#[derive(Deserialize)]
+struct ResetPasswordReq {
+    identifier: String,
+    recovery_input: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
 struct CreateFolderReq {
     name: String,
 }
@@ -490,6 +502,48 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         }
         let _ = req.respond(json_response(200, &json!({ "ok": true })));
+        return;
+    }
+
+    if method == Method::Post && path == "/api/auth/forgot-password" {
+        let resp = match read_json_body::<ForgotPasswordReq>(&mut req) {
+            Ok(body) => match state.supabase {
+                Some(ref sb) => match sb.request_password_reset(&body.identifier) {
+                    Ok((email, message)) => {
+                        json_response(200, &json!({ "ok": true, "email": email, "message": message }))
+                    }
+                    Err(e) => err_response(400, e),
+                },
+                None => err_response(
+                    400,
+                    "Password reset via email is only available in Cloud (Supabase) mode.",
+                ),
+            },
+            Err(e) => err_response(400, e),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    if method == Method::Post && path == "/api/auth/reset-password" {
+        let resp = match read_json_body::<ResetPasswordReq>(&mut req) {
+            Ok(body) => match state.supabase {
+                Some(ref sb) => match sb.complete_password_reset(
+                    &body.identifier,
+                    &body.recovery_input,
+                    &body.new_password,
+                ) {
+                    Ok(message) => json_response(200, &json!({ "ok": true, "message": message })),
+                    Err(e) => err_response(400, e),
+                },
+                None => err_response(
+                    400,
+                    "Password reset via email is only available in Cloud (Supabase) mode.",
+                ),
+            },
+            Err(e) => err_response(400, e),
+        };
+        let _ = req.respond(resp);
         return;
     }
 

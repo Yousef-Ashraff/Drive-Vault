@@ -1553,7 +1553,10 @@
         <input id="si-identifier" type="text" placeholder="Enter username or email" required autocomplete="username" />
       </div>
       <div class="form-group">
-        <label for="si-password">Password</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <label for="si-password" style="margin-bottom:0">Password</label>
+          <button id="btn-forgot-pw" type="button" style="border:none;background:transparent;color:var(--primary);font-size:12.5px;font-weight:600;cursor:pointer;padding:0">Forgot password?</button>
+        </div>
         <div class="pw-wrap">
           <input id="si-password" type="password" placeholder="Enter password" required autocomplete="current-password" />
           <button class="pw-toggle" type="button" data-target="si-password">Show</button>
@@ -2096,6 +2099,166 @@
     clearInvalidFields();
     showAuthError("");
   };
+
+  $("btn-forgot-pw").onclick = () => {
+    const prefill = ($("si-identifier")?.value || "").trim();
+    openForgotPasswordModal(prefill);
+  };
+
+  function openForgotPasswordModal(prefillIdent = "") {
+    let step = 1;
+    let resolvedIdent = prefillIdent;
+
+    function renderStep1() {
+      step = 1;
+      openModal({
+        title: "Forgot Password",
+        bodyHtml: `
+          <p style="font-size:13.5px;color:var(--text-muted);margin-bottom:12px;line-height:1.5">
+            Enter your <strong>Username or Email</strong> and we'll send a password reset link to your email address.
+          </p>
+          <div class="form-group">
+            <label for="fp-identifier">Username or Email</label>
+            <input id="fp-identifier" type="text" placeholder="e.g. yousef or yousef@example.com" value="${esc(resolvedIdent)}" />
+          </div>
+          <div id="fp-err" class="alert-box alert-danger hidden"></div>
+          <div style="margin-top:8px;text-align:right">
+            <button id="fp-have-code" type="button" style="border:none;background:transparent;color:var(--primary);font-size:12.5px;font-weight:600;cursor:pointer">I already have a reset link or code &rarr;</button>
+          </div>
+        `,
+        buttons: [
+          { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+          {
+            label: "Send Reset Email",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              const ident = $("fp-identifier").value.trim();
+              const errEl = $("fp-err");
+              errEl.classList.add("hidden");
+              if (!ident) {
+                errEl.textContent = "Please enter your username or email.";
+                errEl.classList.remove("hidden");
+                return;
+              }
+              btn.disabled = true;
+              btn.textContent = "Sending...";
+              try {
+                const res = await api("/api/auth/forgot-password", {
+                  method: "POST",
+                  body: JSON.stringify({ identifier: ident }),
+                });
+                resolvedIdent = res.email || ident;
+                renderStep2(res.message || "Reset email sent! Check your inbox.");
+              } catch (err) {
+                errEl.textContent = err.message || "Could not send reset email.";
+                errEl.classList.remove("hidden");
+                btn.disabled = false;
+                btn.textContent = "Send Reset Email";
+              }
+            },
+          },
+        ],
+      });
+
+      const haveCode = $("fp-have-code");
+      if (haveCode) {
+        haveCode.onclick = () => {
+          resolvedIdent = ($("fp-identifier")?.value || resolvedIdent).trim();
+          renderStep2("");
+        };
+      }
+      setTimeout(() => $("fp-identifier")?.focus(), 40);
+    }
+
+    function renderStep2(infoMsg = "") {
+      step = 2;
+      openModal({
+        title: "Set New Password",
+        bodyHtml: `
+          ${infoMsg ? `<div class="alert-box alert-success" style="user-select:text">${esc(infoMsg)}</div>` : ""}
+          <div class="admin-guide-box" style="margin-bottom:12px">
+            <div class="admin-guide-title">How to complete your reset</div>
+            <ol class="admin-guide-steps">
+              <li>Open the password reset email from <strong>Supabase Auth / Drive Vault</strong> and click the reset link.</li>
+              <li>On the page that opens, click <strong>Copy Reset Code</strong> (or copy the full URL from your browser address bar).</li>
+              <li>Paste it below, enter your new password, and click <strong>Update Password</strong>.</li>
+            </ol>
+          </div>
+          <div class="form-group">
+            <label for="rp-ident">Username or Email</label>
+            <input id="rp-ident" type="text" value="${esc(resolvedIdent)}" placeholder="Your username or email" />
+          </div>
+          <div class="form-group">
+            <label for="rp-token">Reset Code or Full Reset Link *</label>
+            <input id="rp-token" type="text" placeholder="Paste the Reset Code or link from your browser..." autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label for="rp-pw">New Password *</label>
+            <input id="rp-pw" type="password" placeholder="Minimum 6 characters" autocomplete="new-password" />
+          </div>
+          <div class="form-group">
+            <label for="rp-confirm">Confirm New Password *</label>
+            <input id="rp-confirm" type="password" placeholder="Re-enter new password" autocomplete="new-password" />
+          </div>
+          <div id="rp-err" class="alert-box alert-danger hidden"></div>
+        `,
+        buttons: [
+          { label: "Back", cls: "btn-secondary", onClick: renderStep1 },
+          {
+            label: "Update Password",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              const errEl = $("rp-err");
+              errEl.classList.add("hidden");
+              const identifier = $("rp-ident").value.trim();
+              const recovery_input = $("rp-token").value.trim();
+              const new_password = $("rp-pw").value;
+              const confirm_pw = $("rp-confirm").value;
+
+              if (!recovery_input) {
+                errEl.textContent = "Please paste the Reset Code or link from your email.";
+                errEl.classList.remove("hidden");
+                return;
+              }
+              if (!new_password || new_password.length < 6) {
+                errEl.textContent = "New password must be at least 6 characters long.";
+                errEl.classList.remove("hidden");
+                return;
+              }
+              if (new_password !== confirm_pw) {
+                errEl.textContent = "Passwords do not match.";
+                errEl.classList.remove("hidden");
+                return;
+              }
+
+              btn.disabled = true;
+              btn.textContent = "Updating...";
+              try {
+                const res = await api("/api/auth/reset-password", {
+                  method: "POST",
+                  body: JSON.stringify({ identifier, recovery_input, new_password }),
+                });
+                closeModal();
+                if (identifier && $("si-identifier")) {
+                  $("si-identifier").value = identifier;
+                }
+                showAuthSuccess(res.message || "Password updated! You can now sign in.");
+                $("si-password")?.focus();
+              } catch (err) {
+                errEl.textContent = err.message || "Failed to update password.";
+                errEl.classList.remove("hidden");
+                btn.disabled = false;
+                btn.textContent = "Update Password";
+              }
+            },
+          },
+        ],
+      });
+      setTimeout(() => $("rp-token")?.focus(), 40);
+    }
+
+    renderStep1();
+  }
 
   $("signin-form").onsubmit = async (e) => {
     e.preventDefault();

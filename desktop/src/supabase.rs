@@ -714,6 +714,153 @@ impl SupabaseBackend {
             .send();
     }
 
+    fn resolve_identifier_to_email(&self, identifier: &str) -> Result<String, String> {
+        let ident = identifier.trim();
+        if ident.is_empty() {
+            return Err("Please enter your username or email.".into());
+        }
+        if ident.contains('@') {
+            return Ok(ident.to_lowercase());
+        }
+        let rpc = self
+            .http
+            .post(format!(
+                "{}/rest/v1/rpc/get_email_by_username",
+                self.config.url
+            ))
+            .header("apikey", &self.config.anon_key)
+            .json(&json!({ "p_username": ident }))
+            .send()
+            .map_err(|e| format!("Network error connecting to Supabase: {e}"))?;
+        let status = rpc.status().as_u16();
+        let text = rpc.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        let resolved: Option<String> = serde_json::from_str(&text).unwrap_or(None);
+        resolved
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No account found with that username.".to_string())
+    }
+
+    pub fn request_password_reset(&self, identifier: &str) -> Result<(String, String), String> {
+        let email = self.resolve_identifier_to_email(identifier)?;
+        let redirect_to = "https://yousef-ashraff.github.io/Drive-Vault/reset-password.html";
+        let resp = self
+            .http
+            .post(format!("{}/auth/v1/recover", self.config.url))
+            .query(&[("redirect_to", redirect_to)])
+            .header("apikey", &self.config.anon_key)
+            .json(&json!({ "email": email }))
+            .send()
+            .map_err(|e| format!("Network error requesting password reset: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            let err = parse_supabase_error(&text, status);
+            if err.to_lowercase().contains("rate limit") {
+                return Err("Too many reset requests. Please wait a minute and try again.".into());
+            }
+            return Err(err);
+        }
+        Ok((
+            email.clone(),
+            format!("Password reset email sent to {email}. Check your inbox (and Spam folder)."),
+        ))
+    }
+
+    pub fn complete_password_reset(
+        &self,
+        identifier: &str,
+        recovery_input: &str,
+        new_password: &str,
+    ) -> Result<String, String> {
+        if new_password.trim().is_empty() || new_password.len() < 6 {
+            return Err("New password must be at least 6 characters long.".into());
+        }
+        let raw = recovery_input.trim();
+        if raw.is_empty() {
+            return Err("Please paste the reset link or recovery code from your email.".into());
+        }
+
+        // 1. Check if the user pasted a redirect URL or raw JWT access_token
+        let extracted_access_token = if let Some(idx) = raw.find("access_token=") {
+            let after = &raw[idx + "access_token=".len()..];
+            let end = after.find(['&', '#', ' ', '\n', '\r']).unwrap_or(after.len());
+            let tok = after[..end].trim();
+            if !tok.is_empty() {
+                Some(tok.to_string())
+            } else {
+                None
+            }
+        } else if raw.starts_with("eyJ") && raw.matches('.').count() == 2 {
+            Some(raw.to_string())
+        } else {
+            None
+        };
+
+        let access_token = if let Some(tok) = extracted_access_token {
+            tok
+        } else {
+            // 2. Otherwise treat it as a 6-digit OTP recovery code
+            let email = self.resolve_identifier_to_email(identifier)?;
+            let verify_resp = self
+                .http
+                .post(format!("{}/auth/v1/verify", self.config.url))
+                .header("apikey", &self.config.anon_key)
+                .json(&json!({
+                    "email": email,
+                    "token": raw,
+                    "type": "recovery"
+                }))
+                .send()
+                .map_err(|e| format!("Network error verifying recovery code: {e}"))?;
+            let v_status = verify_resp.status().as_u16();
+            let v_text = verify_resp.text().unwrap_or_default();
+            if v_status >= 400 {
+                return Err(parse_supabase_error(&v_text, v_status));
+            }
+            let v_json: Value = serde_json::from_str(&v_text)
+                .map_err(|_| "Unexpected response verifying recovery code.".to_string())?;
+            v_json
+                .get("access_token")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Recovery code was invalid or expired. Please request a new reset email."
+                        .to_string()
+                })?
+        };
+
+        // 3. Update the user's password with the recovery access token
+        let upd_resp = self
+            .http
+            .put(format!("{}/auth/v1/user", self.config.url))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&json!({ "password": new_password }))
+            .send()
+            .map_err(|e| format!("Network error updating password: {e}"))?;
+        let u_status = upd_resp.status().as_u16();
+        let u_text = upd_resp.text().unwrap_or_default();
+        if u_status >= 400 {
+            return Err(parse_supabase_error(&u_text, u_status));
+        }
+
+        // Invalidate the temporary recovery session
+        let _ = self
+            .http
+            .post(format!("{}/auth/v1/logout", self.config.url))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&EmptyObj {})
+            .send();
+
+        Ok("Password updated successfully! You can now sign in with your new password.".into())
+    }
+
     // ---------- REST & Storage helpers ----------
     fn rest_get<T: for<'de> Deserialize<'de>>(
         &self,
