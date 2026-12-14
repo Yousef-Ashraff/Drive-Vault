@@ -666,6 +666,144 @@ Deno.serve(async (req: Request) => {
       return jsonResp(200, { removed: true, message: `Removed Google Drive #${accountId}.` });
     }
 
+    // Admin: list all members with active status and admin role
+    if (payload.action === "admin-list-members") {
+      if (!user.is_admin) {
+        return jsonResp(403, { error: "Admin permission required to view members." });
+      }
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+
+      const [profResp, authResp] = await Promise.all([
+        fetch(
+          `${svc.url}/rest/v1/profiles?select=id,username,email,is_admin,created_at&order=created_at.asc`,
+          { headers: svc.headers },
+        ),
+        fetch(`${svc.url}/auth/v1/admin/users?per_page=1000`, {
+          headers: svc.headers,
+        }).catch(() => null),
+      ]);
+
+      if (!profResp.ok) {
+        const errText = await profResp.text();
+        return jsonResp(500, { error: `Failed to load members: ${errText}` });
+      }
+      const profiles = await profResp.json().catch(() => []);
+      const authUsersMap = new Map<
+        string,
+        { confirmed: boolean; banned: boolean; last_sign_in_at: string | null }
+      >();
+
+      if (authResp && authResp.ok) {
+        const authData = await authResp.json().catch(() => ({}));
+        const authUsers = Array.isArray(authData?.users) ? authData.users : [];
+        for (const au of authUsers) {
+          if (!au?.id) continue;
+          const bannedUntil = au.banned_until ? Date.parse(String(au.banned_until)) : NaN;
+          const isBanned = !Number.isNaN(bannedUntil) && bannedUntil > Date.now();
+          const confirmed = Boolean(au.email_confirmed_at || au.confirmed_at);
+          authUsersMap.set(String(au.id), {
+            confirmed,
+            banned: isBanned,
+            last_sign_in_at: au.last_sign_in_at ? String(au.last_sign_in_at) : null,
+          });
+        }
+      }
+
+      const members = (Array.isArray(profiles) ? profiles : []).map((p: Record<string, unknown>) => {
+        const id = String(p.id || "");
+        const authInfo = authUsersMap.get(id);
+        const isActive = authInfo ? authInfo.confirmed && !authInfo.banned : true;
+        return {
+          id,
+          username: String(p.username || ""),
+          email: String(p.email || ""),
+          is_admin: Boolean(p.is_admin),
+          is_active: isActive,
+          is_self: id === user.id,
+          created_at: p.created_at ? String(p.created_at) : "",
+          last_sign_in_at: authInfo?.last_sign_in_at || "",
+        };
+      });
+
+      return jsonResp(200, { members });
+    }
+
+    // Admin: promote an active member to admin or demote another admin
+    if (payload.action === "admin-set-role") {
+      if (!user.is_admin) {
+        return jsonResp(403, { error: "Admin permission required to change member roles." });
+      }
+      const svc = getServiceHeaders();
+      if (!svc) {
+        return jsonResp(500, { error: "Server service role key is not configured." });
+      }
+      const targetUserId = String(payload.user_id || "").trim();
+      const makeAdmin = Boolean(payload.is_admin);
+      if (!targetUserId) {
+        return jsonResp(400, { error: "Missing 'user_id'." });
+      }
+      if (targetUserId === user.id && !makeAdmin) {
+        return jsonResp(400, { error: "You cannot remove your own admin role." });
+      }
+
+      // Verify target member exists
+      const pResp = await fetch(
+        `${svc.url}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUserId)}&select=id,username,email,is_admin&limit=1`,
+        { headers: svc.headers },
+      );
+      const pRows = pResp.ok ? await pResp.json().catch(() => []) : [];
+      if (!Array.isArray(pRows) || pRows.length === 0) {
+        return jsonResp(404, { error: "Member not found." });
+      }
+      const target = pRows[0];
+
+      // When promoting, verify the member is active (confirmed & not banned)
+      if (makeAdmin) {
+        const auResp = await fetch(
+          `${svc.url}/auth/v1/admin/users/${encodeURIComponent(targetUserId)}`,
+          { headers: svc.headers },
+        ).catch(() => null);
+        if (auResp && auResp.ok) {
+          const au = await auResp.json().catch(() => null);
+          if (au) {
+            const bannedUntil = au.banned_until ? Date.parse(String(au.banned_until)) : NaN;
+            const isBanned = !Number.isNaN(bannedUntil) && bannedUntil > Date.now();
+            const confirmed = Boolean(au.email_confirmed_at || au.confirmed_at);
+            if (!confirmed || isBanned) {
+              return jsonResp(400, {
+                error: `Cannot promote "${target.username}" because this account is not active yet.`,
+              });
+            }
+          }
+        }
+      }
+
+      const patchResp = await fetch(
+        `${svc.url}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUserId)}`,
+        {
+          method: "PATCH",
+          headers: svc.headers,
+          body: JSON.stringify({ is_admin: makeAdmin }),
+        },
+      );
+      if (!patchResp.ok) {
+        const errText = await patchResp.text();
+        return jsonResp(500, { error: `Failed to update role: ${errText}` });
+      }
+
+      return jsonResp(200, {
+        ok: true,
+        user_id: targetUserId,
+        is_admin: makeAdmin,
+        message: makeAdmin
+          ? `Promoted "${target.username}" to Admin.`
+          : `Removed Admin role from "${target.username}".`,
+      });
+    }
+
     const accounts = await loadDriveAccounts();
     if (!accounts.length) {
       return jsonResp(500, {

@@ -1634,6 +1634,51 @@ impl SupabaseBackend {
             .map_err(|e| format!("Invalid response from Google Drive sync: {e}"))
     }
 
+    pub fn admin_list_members(&self, token: &str) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "action": "admin-list-members" }))
+            .send()
+            .map_err(|e| format!("Network error loading members: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response loading members: {e}"))
+    }
+
+    pub fn admin_set_member_role(
+        &self,
+        token: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.gdrive_proxy_url())
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "action": "admin-set-role",
+                "user_id": user_id.trim(),
+                "is_admin": is_admin
+            }))
+            .send()
+            .map_err(|e| format!("Network error updating member role: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status >= 400 {
+            return Err(parse_supabase_error(&text, status));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("Invalid response updating member role: {e}"))
+    }
+
     // ---------- Public Drive API ----------
     pub fn list_root_folders(&self, token: &str) -> Result<Vec<FolderItem>, String> {
         let folders = self.fetch_all_folders(token)?;

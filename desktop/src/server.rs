@@ -106,6 +106,12 @@ struct OpenUrlReq {
     url: String,
 }
 
+#[derive(Deserialize)]
+struct SetMemberRoleReq {
+    user_id: String,
+    is_admin: bool,
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -1246,6 +1252,32 @@ fn handle_request(state: &AppState, mut req: Request) {
                 }),
             ),
         },
+
+        (Method::Get, "/api/admin/members") => match state.supabase {
+            Some(ref sb) => match sb.admin_list_members(&tok) {
+                Ok(v) => json_response(200, &v),
+                Err(e) => err_response(403, e),
+            },
+            None => err_response(400, "Admin panel is only available in Cloud (Supabase) mode."),
+        },
+
+        (Method::Post, "/api/admin/members/role") => {
+            match read_json_body::<SetMemberRoleReq>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => {
+                        match sb.admin_set_member_role(&tok, &body.user_id, body.is_admin) {
+                            Ok(v) => json_response(200, &v),
+                            Err(e) => err_response(400, e),
+                        }
+                    }
+                    None => err_response(
+                        400,
+                        "Admin panel is only available in Cloud (Supabase) mode.",
+                    ),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
 
         (Method::Post, "/api/redo") => match state.undo.pop_redo(&user.id) {
             None => err_response(400, "Nothing to redo."),

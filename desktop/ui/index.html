@@ -758,6 +758,114 @@
     user-select: none;
   }
   .admin-check-row input { width: auto; margin: 0; cursor: pointer; }
+  .btn-admin-nav {
+    background: #eef4ff;
+    color: var(--primary);
+    border: 1px solid #c2d7fa;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .btn-admin-nav:hover, .btn-admin-nav.active {
+    background: var(--primary);
+    color: #fff;
+    border-color: var(--primary);
+  }
+  .admin-page-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .admin-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+  }
+  .admin-kpi-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .admin-kpi-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .admin-kpi-val {
+    font-size: 24px;
+    font-weight: 800;
+    color: var(--text);
+  }
+  .admin-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .admin-section-head h3 {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .admin-search-input {
+    width: 280px;
+    max-width: 100%;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 13.5px;
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .admin-search-input:focus {
+    border-color: var(--primary);
+    background: var(--surface);
+  }
+  .admin-member-cell {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+  }
+  .admin-member-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #e8f0fe;
+    color: var(--primary);
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .admin-member-avatar.is-admin {
+    background: linear-gradient(135deg, #1a73e8, #34a853);
+    color: #fff;
+  }
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 99px;
+    white-space: nowrap;
+  }
+  .pill-active { background: var(--success-bg); color: var(--success); }
+  .pill-pending { background: var(--warn-bg); color: var(--warn); }
+  .pill-admin { background: #e8f0fe; color: #174ea6; }
+  .pill-member { background: #eef1f5; color: var(--text-muted); }
   .storage-track-wrap {
     flex: 1;
     min-width: 140px;
@@ -1519,6 +1627,7 @@
 
     <!-- User Chip -->
     <div class="user-chip">
+      <button class="btn btn-admin-nav hidden" id="btn-admin-page" type="button" title="Admin Panel — Manage Members &amp; Storage">Admin</button>
       <button class="btn btn-ghost" id="btn-shortcuts" type="button" title="Keyboard Shortcuts (Ctrl+/)">Shortcuts</button>
       <div class="user-avatar" id="user-avatar">U</div>
       <span class="user-name" id="user-name">User</span>
@@ -1645,6 +1754,9 @@
     dropdownOpen: false,
     activeDropdownIdx: -1,
     searchDebounce: null,
+    view: "drive", // "drive" | "admin"
+    adminMembers: [],
+    adminMemberFilter: "",
     adminStorage: { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
   };
 
@@ -2128,9 +2240,17 @@
     state.selectedMetaPath = null;
     state.selectedItem = null;
     state.kbdIndex = -1;
+    state.view = "drive";
+    state.adminMembers = [];
+    state.adminMemberFilter = "";
     state.adminStorage = { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" };
     const addBtn = $("btn-admin-add-drive");
     if (addBtn) addBtn.classList.add("hidden");
+    const adminNav = $("btn-admin-page");
+    if (adminNav) {
+      adminNav.classList.add("hidden");
+      adminNav.classList.remove("active");
+    }
     persistSession();
     $("app-screen").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
@@ -2143,7 +2263,14 @@
   };
 
   $("brand-home").onclick = () => {
+    state.view = "drive";
     state.currentFolder = null;
+    loadCurrentView();
+  };
+
+  $("btn-admin-page").onclick = () => {
+    if (!state.adminStorage.is_admin) return;
+    state.view = state.view === "admin" ? "drive" : "admin";
     loadCurrentView();
   };
 
@@ -2165,6 +2292,15 @@
     }
     const addBtn = $("btn-admin-add-drive");
     if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
+    const adminNav = $("btn-admin-page");
+    if (adminNav) {
+      adminNav.classList.toggle("hidden", !state.adminStorage.is_admin);
+      adminNav.classList.toggle("active", state.view === "admin");
+    }
+    if (!state.adminStorage.is_admin && state.view === "admin") {
+      state.view = "drive";
+      loadCurrentView();
+    }
     if (lastStorageUsage && !$("storage-popover").classList.contains("hidden")) {
       renderStoragePopover(lastStorageUsage);
     }
@@ -2191,6 +2327,15 @@
 
     const addBtn = $("btn-admin-add-drive");
     if (addBtn) addBtn.classList.toggle("hidden", !state.adminStorage.is_admin);
+    const adminNav = $("btn-admin-page");
+    if (adminNav) {
+      adminNav.classList.toggle("hidden", !state.adminStorage.is_admin);
+      adminNav.classList.toggle("active", state.view === "admin");
+    }
+    if (!state.adminStorage.is_admin && state.view === "admin") {
+      state.view = "drive";
+      loadCurrentView();
+    }
 
     if (!list.length) {
       body.innerHTML = `<div style="font-size:13px;color:var(--text-muted);text-align:center;padding:12px">No storage details available.</div>`;
@@ -2531,13 +2676,226 @@
   async function loadCurrentView() {
     persistSession();
     state.kbdIndex = -1;
+    const adminNav = $("btn-admin-page");
+    if (adminNav) adminNav.classList.toggle("active", state.view === "admin");
     renderToolbar();
+    if (state.view === "admin") {
+      $("meta-drawer").classList.add("hidden");
+      state.selectedMetaPath = null;
+      await loadAdminMembers();
+      loadStorageUsage();
+      return;
+    }
     if (state.currentFolder === null) {
       await loadRootFolders();
     } else {
       await loadFolderFiles(state.currentFolder);
     }
     loadStorageUsage();
+  }
+
+  function fmtAdminDate(iso) {
+    if (!iso) return "Never";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  async function loadAdminMembers() {
+    const panel = $("content-panel");
+    if (!state.adminMembers.length) {
+      panel.innerHTML = `<div class="empty-state"><p>Loading members...</p></div>`;
+    }
+    try {
+      const data = await api("/api/admin/members");
+      state.adminMembers = Array.isArray(data.members) ? data.members : [];
+      renderAdminPage();
+    } catch (err) {
+      panel.innerHTML = `<div class="empty-state"><h3>Admin Access Error</h3><p>${esc(err.message)}</p></div>`;
+    }
+  }
+
+  function renderAdminPage() {
+    if (state.view !== "admin") return;
+    const panel = $("content-panel");
+    const all = state.adminMembers || [];
+    const totalCount = all.length;
+    const adminCount = all.filter((m) => m.is_admin).length;
+    const activeCount = all.filter((m) => m.is_active).length;
+    const storageCount =
+      lastStorageUsage && Array.isArray(lastStorageUsage.storages)
+        ? lastStorageUsage.storages.length
+        : 0;
+
+    const q = (state.adminMemberFilter || "").trim().toLowerCase();
+    const filtered = q
+      ? all.filter(
+          (m) =>
+            String(m.username || "").toLowerCase().includes(q) ||
+            String(m.email || "").toLowerCase().includes(q)
+        )
+      : all;
+
+    const rowsHtml = filtered.length
+      ? filtered
+          .map((m) => {
+            const initial = (m.username || m.email || "U")[0].toUpperCase();
+            const statusPill = m.is_active
+              ? `<span class="pill-badge pill-active">Active</span>`
+              : `<span class="pill-badge pill-pending">Pending</span>`;
+            const rolePill = m.is_admin
+              ? `<span class="pill-badge pill-admin">Admin</span>`
+              : `<span class="pill-badge pill-member">Member</span>`;
+
+            let actionHtml = "";
+            if (m.is_self) {
+              actionHtml = `<span style="font-size:12px;color:var(--text-muted);font-weight:600">Current Admin</span>`;
+            } else if (m.is_admin) {
+              actionHtml = `<button class="btn btn-danger-outline" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="0">Remove Admin</button>`;
+            } else if (m.is_active) {
+              actionHtml = `<button class="btn btn-primary" type="button" style="padding:5px 10px;font-size:12px" data-role-id="${esc(m.id)}" data-role-name="${esc(m.username)}" data-role-make="1">Make Admin</button>`;
+            } else {
+              actionHtml = `<span style="font-size:12px;color:var(--text-muted)">Must be active</span>`;
+            }
+
+            return `
+              <tr>
+                <td>
+                  <div class="admin-member-cell">
+                    <div class="admin-member-avatar ${m.is_admin ? "is-admin" : ""}">${esc(initial)}</div>
+                    <div>
+                      <span dir="auto">${esc(m.username || "—")}</span>
+                      ${m.is_self ? `<span style="font-size:11px;color:var(--primary);margin-left:5px">(You)</span>` : ""}
+                    </div>
+                  </div>
+                </td>
+                <td style="color:var(--text-muted);user-select:text">${esc(m.email)}</td>
+                <td>${statusPill}</td>
+                <td>${rolePill}</td>
+                <td style="font-size:12.5px;color:var(--text-muted)">${esc(fmtAdminDate(m.last_sign_in_at || m.created_at))}</td>
+                <td style="text-align:right">${actionHtml}</td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:24px">No members matched your search.</td></tr>`;
+
+    panel.innerHTML = `
+      <div class="admin-page-wrap">
+        <div class="admin-kpi-grid">
+          <div class="admin-kpi-card">
+            <span class="admin-kpi-label">Total Members</span>
+            <span class="admin-kpi-val">${totalCount}</span>
+          </div>
+          <div class="admin-kpi-card">
+            <span class="admin-kpi-label">Admins</span>
+            <span class="admin-kpi-val" style="color:var(--primary)">${adminCount}</span>
+          </div>
+          <div class="admin-kpi-card">
+            <span class="admin-kpi-label">Active Members</span>
+            <span class="admin-kpi-val" style="color:var(--success)">${activeCount}</span>
+          </div>
+          <div class="admin-kpi-card">
+            <span class="admin-kpi-label">Connected Storages</span>
+            <span class="admin-kpi-val">${storageCount || "—"}</span>
+          </div>
+        </div>
+
+        <div class="admin-section-head">
+          <div>
+            <h3>Members &amp; Admin Permissions</h3>
+            <p style="font-size:12.5px;color:var(--text-muted);margin-top:2px">Promote any active member to Admin so they can manage storage pools and members.</p>
+          </div>
+          <input class="admin-search-input" id="admin-member-search" type="text" placeholder="Filter by username or email..." value="${esc(state.adminMemberFilter)}" />
+        </div>
+
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th>Member</th>
+              <th>Email</th>
+              <th>Status</th>
+              <th>Role</th>
+              <th>Last Active</th>
+              <th style="text-align:right">Action</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+
+    const searchEl = $("admin-member-search");
+    if (searchEl) {
+      searchEl.oninput = () => {
+        state.adminMemberFilter = searchEl.value;
+        const pos = searchEl.selectionStart;
+        renderAdminPage();
+        const nextInput = $("admin-member-search");
+        if (nextInput) {
+          nextInput.focus();
+          try { nextInput.setSelectionRange(pos, pos); } catch {}
+        }
+      };
+    }
+
+    panel.querySelectorAll("[data-role-id]").forEach((btn) => {
+      btn.onclick = () => {
+        const userId = btn.getAttribute("data-role-id");
+        const username = btn.getAttribute("data-role-name") || "this member";
+        const makeAdmin = btn.getAttribute("data-role-make") === "1";
+        confirmChangeMemberRole(userId, username, makeAdmin);
+      };
+    });
+  }
+
+  function confirmChangeMemberRole(userId, username, makeAdmin) {
+    openModal({
+      title: makeAdmin ? "Promote Member to Admin" : "Remove Admin Role",
+      bodyHtml: `
+        <p style="font-size:14px;color:var(--text);line-height:1.55">
+          ${
+            makeAdmin
+              ? `Promote <strong>${esc(username)}</strong> to <strong>Admin</strong>? They will be able to access the Admin Page, connect new Google Drive storages, and manage member roles.`
+              : `Remove <strong>Admin</strong> permissions from <strong>${esc(username)}</strong>? They will remain a regular active member.`
+          }
+        </p>
+        <div id="role-change-err" class="alert-box alert-danger hidden" style="margin-top:10px"></div>
+      `,
+      buttons: [
+        { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+        {
+          label: makeAdmin ? "Promote to Admin" : "Remove Admin",
+          cls: makeAdmin ? "btn-primary" : "btn-danger",
+          onClick: async (btn) => {
+            const errEl = $("role-change-err");
+            errEl.classList.add("hidden");
+            btn.disabled = true;
+            btn.textContent = "Updating...";
+            try {
+              const res = await api("/api/admin/members/role", {
+                method: "POST",
+                body: JSON.stringify({ user_id: userId, is_admin: makeAdmin }),
+              });
+              closeModal();
+              showToast(res.message || "Member role updated.", "success");
+              await loadAdminMembers();
+            } catch (err) {
+              errEl.textContent = err.message || "Failed to update role.";
+              errEl.classList.remove("hidden");
+              btn.disabled = false;
+              btn.textContent = makeAdmin ? "Promote to Admin" : "Remove Admin";
+            }
+          },
+        },
+      ],
+    });
   }
 
   let gdriveSyncInFlight = false;
@@ -2586,6 +2944,26 @@
   function renderToolbar() {
     const bc = $("breadcrumbs");
     const actions = $("toolbar-actions");
+
+    if (state.view === "admin") {
+      bc.innerHTML = `
+        <button class="crumb-btn" id="btn-admin-back" type="button">&larr; My Drive</button>
+        <span class="crumb-sep">/</span>
+        <span class="crumb-current">Admin Panel</span>
+        <span class="crumb-count" id="item-count-badge">${state.adminMembers.length} member(s)</span>
+      `;
+      actions.innerHTML = `
+        <button class="btn btn-primary" id="btn-admin-page-add-drive" type="button">+ Add Google Drive</button>
+        <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh Members">&#x21bb;</button>
+      `;
+      $("btn-admin-back").onclick = () => {
+        state.view = "drive";
+        loadCurrentView();
+      };
+      $("btn-admin-page-add-drive").onclick = openAddGoogleDriveModal;
+      $("btn-refresh").onclick = () => loadAdminMembers();
+      return;
+    }
 
     if (state.currentFolder === null) {
       bc.innerHTML = `
