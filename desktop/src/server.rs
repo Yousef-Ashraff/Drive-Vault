@@ -21,6 +21,7 @@ use crate::storage::{
 };
 use crate::supabase::{SupabaseBackend, CANCELLED_ERR};
 use crate::undo::{UndoAction, UndoManager};
+use crate::upload_queue::{PendingFileEntry, UploadQueueManager};
 use crate::win_shell;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -33,6 +34,7 @@ pub struct AppState {
     pub supabase: Option<SupabaseBackend>,
     pub progress: ProgressTracker,
     pub undo: UndoManager,
+    pub upload_queue: UploadQueueManager,
 }
 
 #[derive(Deserialize)]
@@ -960,6 +962,68 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         }
 
+        (Method::Get, "/api/upload/queue") => match state.upload_queue.load() {
+            None => json_response(200, &json!({ "has_pending": false })),
+            Some(job) => {
+                let remaining = job.remaining_files().len();
+                json_response(
+                    200,
+                    &json!({
+                        "has_pending": true,
+                        "id": job.id,
+                        "kind": job.kind,
+                        "target_folder": job.target_folder,
+                        "total_files": job.files.len(),
+                        "completed_count": job.completed_rels.len(),
+                        "remaining_count": remaining,
+                        "created_at": job.created_at
+                    }),
+                )
+            }
+        },
+
+        (Method::Post, "/api/upload/queue/resume") => match state.upload_queue.load() {
+            None => json_response(200, &json!({ "cancelled": true, "message": "No pending upload found." })),
+            Some(job) => match state.supabase {
+                Some(ref sb) => match sb.resume_upload_job(
+                    &tok,
+                    &job,
+                    &state.upload_queue,
+                    &user.username,
+                    &state.progress,
+                ) {
+                    Ok(result) => json_response(200, &result),
+                    Err(e) if e == CANCELLED_ERR => json_response(
+                        200,
+                        &json!({ "cancelled": true, "message": "Resumed upload cancelled & rolled back." }),
+                    ),
+                    Err(e) => err_response(400, e),
+                },
+                None => {
+                    state.upload_queue.clear();
+                    json_response(
+                        200,
+                        &json!({ "cancelled": true, "message": "Queue cleared (local mode)." }),
+                    )
+                }
+            },
+        },
+
+        (Method::Post, "/api/upload/queue/discard") => {
+            if let Some(job) = state.upload_queue.load() {
+                if !job.completed_rels.is_empty() && job.kind == "folder_root" {
+                    if let Some(ref sb) = state.supabase {
+                        let _ = sb.delete_item(&tok, &job.target_folder, &user.username, &state.progress);
+                    }
+                }
+            }
+            state.upload_queue.clear();
+            json_response(
+                200,
+                &json!({ "ok": true, "message": "Pending upload cancelled and cleaned up." }),
+            )
+        }
+
         (Method::Post, "/api/upload/folder/apply") => {
             match read_json_body::<ApplyFolderUploadReq>(&mut req) {
                 Ok(body) => {
@@ -968,6 +1032,41 @@ fn handle_request(state: &AppState, mut req: Request) {
                         "UPLOAD",
                         &format!("folder/apply: mode={} src='{}'", body.mode, src.display()),
                     );
+                    let folder_name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "folder".into());
+                    // Save pending upload queue so if the app/PC closes mid-upload it can resume next launch
+                    if body.mode == "create" {
+                        let entries: Vec<PendingFileEntry> = walkdir::WalkDir::new(&src)
+                            .min_depth(1)
+                            .into_iter()
+                            .filter_map(|e| e.ok())
+                            .filter(|e| e.file_type().is_file())
+                            .filter_map(|e| {
+                                let rel = e
+                                    .path()
+                                    .strip_prefix(&src)
+                                    .ok()?
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                                Some(PendingFileEntry {
+                                    local_path: e.path().to_string_lossy().to_string(),
+                                    rel_in_folder: rel,
+                                    size_bytes: sz,
+                                })
+                            })
+                            .collect();
+                        if !entries.is_empty() {
+                            state.upload_queue.save_new(
+                                "folder_root",
+                                &folder_name,
+                                &src.to_string_lossy(),
+                                entries,
+                            );
+                        }
+                    }
                     let res = match state.supabase {
                         Some(ref sb) => sb.apply_folder_upload(
                             &tok,
@@ -977,14 +1076,10 @@ fn handle_request(state: &AppState, mut req: Request) {
                             &state.progress,
                         ),
                         None => {
-                            let fname = src
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "folder".into());
                             let _pg = ProgressGuard::start(
                                 &state.progress,
                                 "upload",
-                                format!("Uploading folder '{}'...", fname),
+                                format!("Uploading folder '{}'...", folder_name),
                                 0,
                             );
                             apply_folder_upload(&state.data_dir, &src, &body.mode).map(|result| {
@@ -998,6 +1093,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                             })
                         }
                     };
+                    // Queue is complete (or cancelled & rolled back)
+                    state.upload_queue.clear();
                     // Always remove staged MTP temp folder after upload completes or fails
                     win_shell::cleanup_if_mtp_temp(&src);
                     match res {

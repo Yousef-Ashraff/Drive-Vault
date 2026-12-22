@@ -10,8 +10,10 @@ mod server;
 mod storage;
 mod supabase;
 mod undo;
+mod upload_queue;
 mod win_drop;
 mod win_shell;
+mod win_tray;
 
 use serde::Serialize;
 use std::env;
@@ -39,6 +41,7 @@ use crate::search::HistoryManager;
 use crate::server::{start_local_server, AppState};
 use crate::supabase::{load_supabase_config, SupabaseBackend};
 use crate::undo::UndoManager;
+use crate::upload_queue::UploadQueueManager;
 
 #[derive(Debug, Clone, Serialize)]
 struct DroppedEntry {
@@ -53,6 +56,8 @@ enum UserEvent {
     Drop(Vec<DroppedEntry>),
     #[cfg(target_os = "windows")]
     EnsureDropTargets(&'static str),
+    Tray(win_tray::TrayCommand),
+    BackgroundUploadFinished,
 }
 
 #[allow(dead_code)]
@@ -143,6 +148,7 @@ fn main() {
         ),
     );
 
+    let progress = ProgressTracker::new();
     let state = Arc::new(AppState {
         data_dir,
         auth: AuthManager::new(&app_data_dir),
@@ -151,7 +157,10 @@ fn main() {
         supabase,
         progress: ProgressTracker::new(),
         undo: UndoManager::new(&app_data_dir),
+        upload_queue: UploadQueueManager::new(&app_data_dir),
     });
+    drop(progress);
+    let state_for_loop = Arc::clone(&state);
 
     let port = start_local_server(state).expect("Failed to start local desktop server");
     let url = format!("http://127.0.0.1:{port}/");
@@ -241,6 +250,27 @@ fn main() {
         mgr
     };
 
+    let tray_proxy = proxy.clone();
+    let tray = win_tray::SystemTray::start(move |cmd| {
+        let _ = tray_proxy.send_event(UserEvent::Tray(cmd));
+    });
+
+    let monitor_proxy = proxy.clone();
+    let monitor_state = Arc::clone(&state_for_loop);
+    std::thread::spawn(move || {
+        let mut was_uploading = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let snap = monitor_state.progress.snapshot();
+            let is_uploading = snap.active && snap.operation == "upload";
+            if was_uploading && !is_uploading {
+                let _ = monitor_proxy.send_event(UserEvent::BackgroundUploadFinished);
+            }
+            was_uploading = is_uploading;
+        }
+    });
+
+    let mut hidden_for_upload = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -248,8 +278,61 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                logger::log("SYSTEM", "Window close requested");
-                *control_flow = ControlFlow::Exit;
+                let snap = state_for_loop.progress.snapshot();
+                if snap.active && snap.operation == "upload" {
+                    hidden_for_upload = true;
+                    window.set_visible(false);
+                    logger::log(
+                        "TRAY",
+                        "Window closed during active upload — hiding to system tray to keep uploading",
+                    );
+                    if let Some(ref t) = tray {
+                        t.show_balloon(
+                            "Drive Vault — Uploading in Background",
+                            "Your upload is still running. Double-click the tray icon to reopen.",
+                        );
+                    }
+                } else {
+                    logger::log("SYSTEM", "Window close requested");
+                    if let Some(ref t) = tray {
+                        t.remove();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::Tray(cmd)) => match cmd {
+                win_tray::TrayCommand::ShowWindow => {
+                    hidden_for_upload = false;
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+                win_tray::TrayCommand::CancelAndExit => {
+                    logger::log("TRAY", "User chose Cancel Upload & Exit from tray menu");
+                    state_for_loop.progress.request_cancel();
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    if let Some(ref t) = tray {
+                        t.remove();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+                win_tray::TrayCommand::Exit => {
+                    logger::log("TRAY", "User chose Exit from tray menu");
+                    if let Some(ref t) = tray {
+                        t.remove();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
+            Event::UserEvent(UserEvent::BackgroundUploadFinished) => {
+                if hidden_for_upload {
+                    logger::log("TRAY", "Background upload finished while hidden");
+                    if let Some(ref t) = tray {
+                        t.show_balloon(
+                            "Drive Vault — Upload Complete",
+                            "Your background upload has finished. Click the tray icon to open.",
+                        );
+                    }
+                }
             }
             #[cfg(target_os = "windows")]
             Event::WindowEvent {
@@ -296,6 +379,7 @@ fn main() {
                         }
                     }
                 }
+                _ => {}
             },
             _ => {}
         }

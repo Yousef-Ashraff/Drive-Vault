@@ -3870,6 +3870,175 @@ impl SupabaseBackend {
         }
     }
 
+    pub fn resume_upload_job(
+        &self,
+        token: &str,
+        job: &crate::upload_queue::PendingUploadJob,
+        queue: &crate::upload_queue::UploadQueueManager,
+        actor: &str,
+        progress: &ProgressTracker,
+    ) -> Result<FolderUploadResult, String> {
+        let remaining = job.remaining_files();
+        if remaining.is_empty() {
+            queue.clear();
+            return Ok(FolderUploadResult {
+                folder_name: job.target_folder.clone(),
+                mode: "resume".into(),
+                copied_files: 0,
+                copied_relative_paths: Vec::new(),
+                message: "All files were already uploaded.".into(),
+            });
+        }
+
+        let (root_name, _) = split_folder_rel(&job.target_folder);
+        let folder = match self.find_folder_by_name(token, &root_name)? {
+            Some(f) => f,
+            None => {
+                let now = Utc::now().to_rfc3339();
+                let mut rows: Vec<SbFolderRow> = self.rest_post(
+                    token,
+                    "folders",
+                    &json!({
+                        "name": root_name,
+                        "normalized_name": normalize_text(&root_name),
+                        "created_by": actor,
+                        "created_at": now,
+                        "uploaded_by": actor,
+                        "uploaded_at": now,
+                        "modified_by": actor,
+                        "modified_at": now
+                    }),
+                    "return=representation",
+                )?;
+                rows.pop()
+                    .ok_or_else(|| "Failed to recreate folder for resume.".to_string())?
+            }
+        };
+
+        let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
+        let affinity = Self::detect_folder_affinity(&existing_rows).or_else(|| {
+            folder
+                .storage_account_id
+                .as_deref()
+                .and_then(|s| s.strip_prefix("gdrive:"))
+                .map(|s| s.to_string())
+        });
+        let existing_lower: Vec<String> = existing_rows
+            .iter()
+            .map(|r| r.relative_in_folder.replace('\\', "/").to_lowercase())
+            .collect();
+
+        let total = remaining.len();
+        let _guard = ProgressGuard::start(
+            progress,
+            "upload",
+            format!("Resuming upload '{}' ({total} left)...", job.target_folder),
+            total,
+        );
+        progress.step(0, total, "Checking storage capacities...");
+        let mut pool = self.prefetch_upload_pool(token, affinity);
+
+        let mut uploaded_rels = Vec::new();
+        let mut uploaded_full_paths = Vec::new();
+        let mut failed_files = Vec::new();
+        let mut cancelled = false;
+
+        for (idx, entry) in remaining.iter().enumerate() {
+            if progress.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if existing_lower.contains(&entry.rel_in_folder.replace('\\', "/").to_lowercase()) {
+                queue.mark_completed(&job.id, &entry.rel_in_folder);
+                progress.step(idx + 1, total, format!("Already uploaded: {}", entry.rel_in_folder));
+                continue;
+            }
+            let local_path = Path::new(&entry.local_path);
+            if !local_path.exists() {
+                failed_files.push(format!("{} (local file not found)", entry.rel_in_folder));
+                queue.mark_completed(&job.id, &entry.rel_in_folder);
+                continue;
+            }
+            match self.upload_file_with_pipeline(
+                token,
+                &folder.id,
+                &folder.name,
+                local_path,
+                &entry.rel_in_folder,
+                actor,
+                "Uploaded file (resumed)",
+                &mut pool,
+                progress,
+                idx,
+                total,
+            ) {
+                Ok((full_rel, _)) => {
+                    queue.mark_completed(&job.id, &entry.rel_in_folder);
+                    uploaded_rels.push(entry.rel_in_folder.clone());
+                    uploaded_full_paths.push(full_rel);
+                    progress.step(idx + 1, total, &entry.rel_in_folder);
+                }
+                Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                Err(err) => {
+                    failed_files.push(format!("{} ({err})", entry.rel_in_folder));
+                    progress.step(idx + 1, total, format!("Failed: {}", entry.rel_in_folder));
+                }
+            }
+        }
+
+        if cancelled {
+            progress.set_rollback_status("Cancelling & removing resumed uploads...");
+            let live_tok = self.fresh_token(token);
+            if !uploaded_rels.is_empty() {
+                if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                    let ul: Vec<String> =
+                        uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
+                    let to_rm: Vec<&SbFileRow> = rows
+                        .iter()
+                        .filter(|r| {
+                            ul.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase())
+                        })
+                        .collect();
+                    let keys: Vec<String> = to_rm
+                        .iter()
+                        .filter(|r| !is_folder_marker(r))
+                        .map(|r| r.storage_key.clone())
+                        .collect();
+                    self.storage_delete_keys(&live_tok, &keys);
+                    for r in to_rm {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    }
+                }
+            }
+            return Err(CANCELLED_ERR.to_string());
+        }
+
+        queue.clear();
+        let copied = uploaded_full_paths.len();
+        if copied == 0 && !failed_files.is_empty() {
+            return Err(failed_files.into_iter().take(5).collect::<Vec<_>>().join("; "));
+        }
+        let message = if failed_files.is_empty() {
+            format!("Resumed & finished uploading '{}' ({copied} file(s)).", job.target_folder)
+        } else {
+            format!(
+                "Resumed '{}': {copied}/{total} file(s) uploaded, {} failed.",
+                job.target_folder,
+                failed_files.len()
+            )
+        };
+        Ok(FolderUploadResult {
+            folder_name: job.target_folder.clone(),
+            mode: "resume".into(),
+            copied_files: copied,
+            copied_relative_paths: uploaded_full_paths,
+            message,
+        })
+    }
+
     /// Upload a local folder (preserving its entire nested subfolder tree) INSIDE an existing folder path.
     pub fn upload_folder_into_parent(
         &self,

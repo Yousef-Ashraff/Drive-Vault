@@ -1820,6 +1820,7 @@
         loadAdminStorageStatus();
         loadCurrentView();
         syncFromGoogleDriveInBackground();
+        checkPendingUploadQueue();
       }
     } catch {
       doLogoutLocal();
@@ -2868,6 +2869,7 @@
               closeModal();
               showToast(res.message || "New Google Drive storage connected!", "success");
               await syncFromGoogleDriveInBackground();
+              checkPendingUploadQueue();
               await loadStorageUsage();
               if (lastStorageUsage) {
                 renderStoragePopover(lastStorageUsage);
@@ -3296,6 +3298,68 @@
     } finally {
       gdriveSyncInFlight = false;
     }
+  }
+
+  async function checkPendingUploadQueue() {
+    if (!state.token) return;
+    try {
+      const q = await api("/api/upload/queue");
+      if (!q || !q.has_pending) return;
+      openModal({
+        title: "Unfinished Upload Found",
+        bodyHtml: `
+          <div class="alert-box alert-warn">
+            The previous upload of <strong dir="auto">${esc(q.target_folder)}</strong> was interrupted before finishing.
+          </div>
+          <p style="font-size:13.5px;color:var(--text-muted)">
+            <strong>${q.remaining_count}</strong> of <strong>${q.total_files}</strong> file(s) still remain to be uploaded.
+            Would you like to resume where it stopped or cancel and remove what was uploaded?
+          </p>
+        `,
+        buttons: [
+          {
+            label: "Cancel & Clean Up",
+            cls: "btn-danger",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                const res = await withProgress(
+                  { operation: "delete", title: "Cleaning up interrupted upload...", immediate: true },
+                  () => api("/api/upload/queue/discard", { method: "POST" })
+                );
+                showToast(res.message || "Interrupted upload removed.", "info");
+                await loadCurrentView();
+              } catch (err) {
+                showErrorModal("Cleanup Error", err.message);
+              }
+            },
+          },
+          {
+            label: "Resume Upload",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                const res = await withProgress(
+                  { operation: "upload", title: `Resuming "${q.target_folder}"...`, immediate: true },
+                  () => api("/api/upload/queue/resume", { method: "POST" })
+                );
+                if (res && res.cancelled) {
+                  showToast(res.message || "Resumed upload cancelled.", "info");
+                } else {
+                  showToast(res.message || "Upload resumed and finished.", "success");
+                }
+                await loadCurrentView();
+              } catch (err) {
+                showErrorModal("Resume Upload Error", err.message);
+              }
+            },
+          },
+        ],
+      });
+    } catch {}
   }
 
   async function syncFromGoogleDriveInBackground() {
