@@ -1761,6 +1761,7 @@
     adminMembers: [],
     adminMemberFilter: "",
     adminStorage: { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
+    logFile: "",
   };
 
   function persistSession() {
@@ -1818,11 +1819,39 @@
           el.classList.toggle("cloud", isCloud);
         }
       }
+      if (cfg.log_file) {
+        state.logFile = cfg.log_file;
+      }
       if (isCloud && $("su-password")) {
         $("su-password").placeholder = "Minimum 6 characters";
       }
     })
     .catch(() => {});
+
+  // ---------- Client Diagnostic Logging ----------
+  function logClient(tag, message) {
+    try {
+      fetch("/api/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: String(tag || "UI"), message: String(message || "") }),
+      }).catch(() => {});
+    } catch {}
+  }
+
+  window.addEventListener("error", (ev) => {
+    logClient("JS_ERROR", `${ev.message || "Error"} at ${ev.filename || ""}:${ev.lineno || 0}:${ev.colno || 0}`);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const r = ev.reason;
+    logClient("JS_REJECT", r && r.message ? r.message : String(r));
+  });
+  window.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+  });
+  window.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+  });
 
   // ---------- Helpers ----------
   const $ = (id) => document.getElementById(id);
@@ -1921,6 +1950,38 @@
         $("progress-card").classList.add("hidden");
       }
     }
+  }
+
+  function showErrorModal(title, message) {
+    const msg = String(message || "An unknown error occurred.");
+    logClient("ERROR_MODAL", `${title}: ${msg}`);
+    const logHint = state.logFile
+      ? `<div style="margin-top:10px;font-size:12px;color:var(--text-muted);user-select:text">Diagnostic log: <code>${esc(state.logFile)}</code></div>`
+      : `<div style="margin-top:10px;font-size:12px;color:var(--text-muted)">Diagnostic log: <code>app_data/drive_vault.log</code></div>`;
+    openModal({
+      title: title || "Error",
+      bodyHtml: `
+        <div class="alert-box alert-danger" style="user-select:text;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto">${esc(msg)}</div>
+        ${logHint}
+      `,
+      buttons: [
+        {
+          label: "Copy Error",
+          cls: "btn-secondary",
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(`${title}: ${msg}`);
+              showToast("Error copied to clipboard.", "info");
+            } catch {}
+          },
+        },
+        {
+          label: "Close",
+          cls: "btn-primary",
+          onClick: () => closeModal(),
+        },
+      ],
+    });
   }
 
   function showToast(message, type = "info", actionBtn = null) {
@@ -4073,6 +4134,12 @@
   function handleFolderInspection(insp) {
     return new Promise(async (resolve) => {
       try {
+        if (!insp || !insp.status) {
+          showErrorModal("Folder Upload Error", "Received empty or invalid folder inspection response.");
+          resolve();
+          return;
+        }
+        logClient("UPLOAD", `handleFolderInspection status=${insp.status} folder='${insp.folder_name || ""}' files=${insp.total_source_files ?? "?"}`);
         if (insp.status === "ready") {
           const applied = await withProgress(
             {
@@ -4086,6 +4153,7 @@
                 body: JSON.stringify({ source_path: insp.source_path, mode: "create" }),
               })
           );
+          logClient("UPLOAD", `apply[create] ok: ${applied.message || ""}`);
           showToast(applied.message, "success");
           await loadCurrentView();
           resolve();
@@ -4172,7 +4240,7 @@
             showToast(res.message, "success");
             await loadCurrentView();
           } catch (err) {
-            showToast(err.message, "error");
+            showErrorModal("Folder Upload Error", err.message);
           } finally {
             btn.disabled = false;
             resolve();
@@ -4205,22 +4273,30 @@
           ],
         });
       } catch (err) {
-        showToast(err.message, "error");
+        showErrorModal("Folder Upload Error", err.message);
         resolve();
       }
     });
   }
 
   async function startUploadFolder() {
+    logClient("UPLOAD", "Upload Folder clicked");
     try {
       const data = await withProgress(
-        { operation: "inspect", title: "Checking folder...", immediate: false },
+        { operation: "inspect", title: "Select a folder to upload...", immediate: true },
         () => api("/api/upload/folder/pick-and-inspect", { method: "POST" })
       );
-      if (data.cancelled) return;
+      if (!data) {
+        showErrorModal("Folder Upload Error", "No response received from local upload handler.");
+        return;
+      }
+      if (data.cancelled) {
+        logClient("UPLOAD", "Upload Folder cancelled by user/dialog");
+        return;
+      }
       await handleFolderInspection(data.inspection);
     } catch (err) {
-      showToast(err.message, "error");
+      showErrorModal("Folder Upload Error", err.message);
     }
   }
 
@@ -4255,12 +4331,13 @@
       showToast("Please open a folder first before uploading files.", "warn");
       return;
     }
+    logClient("UPLOAD", `Upload Files clicked in '${state.currentFolder}'`);
     try {
       const data = await withProgress(
         {
           operation: "upload",
-          title: `Uploading to "${state.currentFolder}"...`,
-          immediate: false,
+          title: `Select file(s) for "${state.currentFolder}"...`,
+          immediate: true,
         },
         () =>
           api("/api/upload/files/pick-and-upload", {
@@ -4268,10 +4345,13 @@
             body: JSON.stringify({ folder_path: state.currentFolder }),
           })
       );
-      if (data.cancelled) return;
+      if (data.cancelled) {
+        logClient("UPLOAD", "Upload Files cancelled");
+        return;
+      }
       await handleFileUploadResult(data.result);
     } catch (err) {
-      showToast(err.message, "error");
+      showErrorModal("File Upload Error", err.message);
     }
   }
 
@@ -4281,8 +4361,9 @@
   const dropSub = $("drop-sub");
 
   window.__onNativeDragEnter = (items) => {
-    if (!state.token) return;
     const arr = Array.isArray(items) ? items : [];
+    logClient("DRAGDROP", `UI DragEnter count=${arr.length} signed_in=${Boolean(state.token)} currentFolder=${state.currentFolder || "<root>"}`);
+    if (!state.token) return;
     const folders = arr.filter((i) => i.is_dir);
     const files = arr.filter((i) => !i.is_dir);
 
@@ -4330,12 +4411,13 @@
 
   window.__onNativeDrop = async (items) => {
     dropOverlay.classList.add("hidden");
+    const arr = Array.isArray(items) ? items : [];
+    logClient("DRAGDROP", `UI Drop count=${arr.length} signed_in=${Boolean(state.token)} currentFolder=${state.currentFolder || "<root>"}`);
     if (!state.token) {
       showToast("Please sign in first to upload files or folders.", "warn");
       return;
     }
 
-    const arr = Array.isArray(items) ? items : [];
     if (!arr.length) return;
 
     const folders = arr.filter((i) => i.is_dir);
@@ -4370,7 +4452,7 @@
           );
           await handleFolderInspection(data.inspection);
         } catch (err) {
-          showToast(err.message, "error");
+          showErrorModal("Dropped Folder Error", err.message);
         }
       }
     } else {
@@ -4408,7 +4490,7 @@
         );
         await handleFileUploadResult(data.result);
       } catch (err) {
-        showToast(err.message, "error");
+        showErrorModal("Dropped File Error", err.message);
       }
     }
   };

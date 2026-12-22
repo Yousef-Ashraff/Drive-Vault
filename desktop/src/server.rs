@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::auth::{AuthManager, PublicUser};
 use crate::clipboard::read_clipboard_paths;
+use crate::logger;
 use crate::metadata::MetadataStore;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{suggest_items, HistoryManager};
@@ -127,6 +128,12 @@ struct SetMemberRoleReq {
 #[derive(Deserialize)]
 struct RemoveMemberReq {
     user_id: String,
+}
+
+#[derive(Deserialize)]
+struct ClientLogReq {
+    tag: Option<String>,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -421,8 +428,27 @@ fn handle_request(state: &AppState, mut req: Request) {
         return;
     }
 
+    // Public client diagnostic logging endpoint
+    if method == Method::Post && path == "/api/log" {
+        if let Ok(body) = read_json_body::<ClientLogReq>(&mut req) {
+            let tag = body
+                .tag
+                .as_deref()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .unwrap_or("UI");
+            let msg: String = body.message.chars().take(2000).collect();
+            logger::log(&format!("UI:{tag}"), &msg);
+        }
+        let _ = req.respond(json_response(200, &json!({ "ok": true })));
+        return;
+    }
+
     // Public app mode/config info
     if method == Method::Get && path == "/api/config" {
+        let log_file = logger::log_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         let resp = match state.supabase {
             Some(ref sb) => json_response(
                 200,
@@ -430,7 +456,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                     "mode": "supabase",
                     "label": "Supabase Cloud",
                     "bucket": sb.config.bucket,
-                    "min_password_length": 6
+                    "min_password_length": 6,
+                    "log_file": log_file
                 }),
             ),
             None => json_response(
@@ -439,7 +466,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                     "mode": "local",
                     "label": "Local Mode",
                     "bucket": "",
-                    "min_password_length": 4
+                    "min_password_length": 4,
+                    "log_file": log_file
                 }),
             ),
         };
@@ -755,12 +783,28 @@ fn handle_request(state: &AppState, mut req: Request) {
         }
 
         (Method::Post, "/api/upload/folder/pick-and-inspect") => {
+            logger::log("UPLOAD", "pick-and-inspect: opening native folder picker");
+            let t0 = std::time::Instant::now();
             let picked = rfd::FileDialog::new()
                 .set_title("Select Folder to Upload")
                 .pick_folder();
+            let elapsed_ms = t0.elapsed().as_millis();
             match picked {
-                None => json_response(200, &json!({ "cancelled": true })),
+                None => {
+                    logger::log(
+                        "UPLOAD",
+                        &format!("pick-and-inspect: picker returned None after {elapsed_ms}ms"),
+                    );
+                    json_response(200, &json!({ "cancelled": true }))
+                }
                 Some(folder_path) => {
+                    logger::log(
+                        "UPLOAD",
+                        &format!(
+                            "pick-and-inspect: picked '{}' after {elapsed_ms}ms",
+                            folder_path.display()
+                        ),
+                    );
                     let fname = folder_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -776,11 +820,25 @@ fn handle_request(state: &AppState, mut req: Request) {
                         None => inspect_folder_upload(&state.data_dir, &folder_path),
                     };
                     match res {
-                        Ok(inspection) => json_response(
-                            200,
-                            &json!({ "cancelled": false, "inspection": inspection }),
-                        ),
-                        Err(e) => err_response(400, e),
+                        Ok(inspection) => {
+                            logger::log(
+                                "UPLOAD",
+                                &format!(
+                                    "pick-and-inspect: ok status={} folder='{}' files={}",
+                                    inspection.status,
+                                    inspection.folder_name,
+                                    inspection.total_source_files
+                                ),
+                            );
+                            json_response(
+                                200,
+                                &json!({ "cancelled": false, "inspection": inspection }),
+                            )
+                        }
+                        Err(e) => {
+                            logger::log("UPLOAD", &format!("pick-and-inspect: ERROR {e}"));
+                            err_response(400, e)
+                        }
                     }
                 }
             }
@@ -790,6 +848,10 @@ fn handle_request(state: &AppState, mut req: Request) {
             match read_json_body::<InspectFolderPathReq>(&mut req) {
                 Ok(body) => {
                     let folder_path = PathBuf::from(&body.source_path);
+                    logger::log(
+                        "UPLOAD",
+                        &format!("inspect-path: '{}'", folder_path.display()),
+                    );
                     let fname = folder_path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -805,8 +867,22 @@ fn handle_request(state: &AppState, mut req: Request) {
                         None => inspect_folder_upload(&state.data_dir, &folder_path),
                     };
                     match res {
-                        Ok(inspection) => json_response(200, &json!({ "inspection": inspection })),
-                        Err(e) => err_response(400, e),
+                        Ok(inspection) => {
+                            logger::log(
+                                "UPLOAD",
+                                &format!(
+                                    "inspect-path: ok status={} folder='{}' files={}",
+                                    inspection.status,
+                                    inspection.folder_name,
+                                    inspection.total_source_files
+                                ),
+                            );
+                            json_response(200, &json!({ "inspection": inspection }))
+                        }
+                        Err(e) => {
+                            logger::log("UPLOAD", &format!("inspect-path: ERROR {e}"));
+                            err_response(400, e)
+                        }
                     }
                 }
                 Err(e) => err_response(400, e),
@@ -817,6 +893,10 @@ fn handle_request(state: &AppState, mut req: Request) {
             match read_json_body::<ApplyFolderUploadReq>(&mut req) {
                 Ok(body) => {
                     let src = PathBuf::from(&body.source_path);
+                    logger::log(
+                        "UPLOAD",
+                        &format!("folder/apply: mode={} src='{}'", body.mode, src.display()),
+                    );
                     let res = match state.supabase {
                         Some(ref sb) => sb.apply_folder_upload(
                             &tok,
@@ -849,6 +929,16 @@ fn handle_request(state: &AppState, mut req: Request) {
                     };
                     match res {
                         Ok(result) => {
+                            logger::log(
+                                "UPLOAD",
+                                &format!(
+                                    "folder/apply: ok folder='{}' mode={} copied_files={} msg={}",
+                                    result.folder_name,
+                                    result.mode,
+                                    result.copied_files,
+                                    result.message
+                                ),
+                            );
                             if result.mode == "create" {
                                 state.undo.push_undo(
                                     &user.id,
@@ -859,7 +949,10 @@ fn handle_request(state: &AppState, mut req: Request) {
                             }
                             json_response(200, &result)
                         }
-                        Err(e) => err_response(400, e),
+                        Err(e) => {
+                            logger::log("UPLOAD", &format!("folder/apply: ERROR {e}"));
+                            err_response(400, e)
+                        }
                     }
                 }
                 Err(e) => err_response(400, e),
@@ -872,12 +965,29 @@ fn handle_request(state: &AppState, mut req: Request) {
                     if body.folder_path.trim().is_empty() {
                         err_response(400, "Please open a folder first before uploading files.")
                     } else {
+                        logger::log(
+                            "UPLOAD",
+                            &format!(
+                                "files/pick-and-upload: opening picker for '{}'",
+                                body.folder_path
+                            ),
+                        );
                         let picked = rfd::FileDialog::new()
                             .set_title(format!("Upload File(s) to {}", body.folder_path))
                             .pick_files();
                         match picked {
-                            None => json_response(200, &json!({ "cancelled": true })),
+                            None => {
+                                logger::log("UPLOAD", "files/pick-and-upload: cancelled");
+                                json_response(200, &json!({ "cancelled": true }))
+                            }
                             Some(files) => {
+                                logger::log(
+                                    "UPLOAD",
+                                    &format!(
+                                        "files/pick-and-upload: picked {} file(s)",
+                                        files.len()
+                                    ),
+                                );
                                 let res = match state.supabase {
                                     Some(ref sb) => sb.upload_files_to_folder(
                                         &tok,
@@ -1404,7 +1514,19 @@ pub fn start_local_server(state: Arc<AppState>) -> Result<u16, String> {
         for req in server.incoming_requests() {
             let st = Arc::clone(&state);
             std::thread::spawn(move || {
-                handle_request(&st, req);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_request(&st, req);
+                }));
+                if let Err(payload) = res {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    };
+                    logger::log("HTTP_PANIC", &msg);
+                }
             });
         }
     });

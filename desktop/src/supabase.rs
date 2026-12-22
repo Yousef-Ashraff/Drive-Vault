@@ -2758,6 +2758,17 @@ impl SupabaseBackend {
 
         let existing_opt = self.find_folder_by_name(token, &folder_name)?;
 
+        let total_source_files = local_entries.len();
+        crate::logger::log(
+            "UPLOAD",
+            &format!(
+                "inspect_folder_upload: folder='{}' local_files={} existing={}",
+                folder_name,
+                total_source_files,
+                existing_opt.is_some()
+            ),
+        );
+
         let existing = match existing_opt {
             None => {
                 let new_files = local_entries
@@ -3250,6 +3261,10 @@ impl SupabaseBackend {
                             progress.step(idx + 1, total, rel);
                         }
                         Err(err) => {
+                            crate::logger::log(
+                                "UPLOAD",
+                                &format!("apply_folder_upload[create] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                            );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
@@ -3384,6 +3399,10 @@ impl SupabaseBackend {
                             progress.step(idx + 1, total, rel);
                         }
                         Err(err) => {
+                            crate::logger::log(
+                                "UPLOAD",
+                                &format!("apply_folder_upload[create] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                            );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
@@ -3481,6 +3500,10 @@ impl SupabaseBackend {
                             progress.step(idx + 1, total, rel);
                         }
                         Err(err) => {
+                            crate::logger::log(
+                                "UPLOAD",
+                                &format!("apply_folder_upload[create] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                            );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }

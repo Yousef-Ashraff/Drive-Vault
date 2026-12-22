@@ -2,6 +2,7 @@
 
 mod auth;
 mod clipboard;
+mod logger;
 mod metadata;
 mod progress;
 mod search;
@@ -9,6 +10,7 @@ mod server;
 mod storage;
 mod supabase;
 mod undo;
+mod win_drop;
 
 use serde::Serialize;
 use std::env;
@@ -19,9 +21,9 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 #[cfg(target_os = "windows")]
-use tao::platform::windows::WindowBuilderExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
-use wry::{DragDropEvent, WebContext, WebViewBuilder};
+use wry::{WebContext, WebViewBuilder};
 
 const APP_ICON_RGBA_64: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
 
@@ -48,6 +50,8 @@ enum UserEvent {
     DragEnter(Vec<DroppedEntry>),
     DragLeave,
     Drop(Vec<DroppedEntry>),
+    #[cfg(target_os = "windows")]
+    EnsureDropTargets(&'static str),
 }
 
 fn classify_paths(paths: Vec<PathBuf>) -> Vec<DroppedEntry> {
@@ -115,11 +119,26 @@ fn main() {
     let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&app_data_dir);
 
+    logger::init(&app_data_dir);
+    std::panic::set_hook(Box::new(|info| {
+        logger::log("PANIC", &format!("{info}"));
+    }));
+
     let project_root = data_dir
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| data_dir.clone());
     let supabase = load_supabase_config(&project_root).map(SupabaseBackend::new);
+    logger::log(
+        "SYSTEM",
+        &format!(
+            "exe={:?} data_dir={:?} app_data_dir={:?} supabase={}",
+            env::current_exe().ok(),
+            data_dir,
+            app_data_dir,
+            supabase.is_some()
+        ),
+    );
 
     let state = Arc::new(AppState {
         data_dir,
@@ -133,6 +152,7 @@ fn main() {
 
     let port = start_local_server(state).expect("Failed to start local desktop server");
     let url = format!("http://127.0.0.1:{port}/");
+    logger::log("SYSTEM", &format!("Local server listening on {url}"));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -156,26 +176,53 @@ fn main() {
     let _ = fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
+    // Keep a no-op drag_drop_handler so wry calls SetAllowExternalDrop(false)
+    // (blocking WebView2 from navigating to dropped files); our NativeDropManager
+    // below replaces wry's one-shot IDropTarget across the parent & all child HWNDs.
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
-        .with_drag_drop_handler(move |event| {
-            match event {
-                DragDropEvent::Enter { paths, .. } => {
-                    let _ = proxy.send_event(UserEvent::DragEnter(classify_paths(paths)));
-                }
-                DragDropEvent::Leave => {
-                    let _ = proxy.send_event(UserEvent::DragLeave);
-                }
-                DragDropEvent::Drop { paths, .. } => {
-                    let _ = proxy.send_event(UserEvent::Drop(classify_paths(paths)));
-                }
-                _ => {}
-            }
-            // Return true to prevent WebView2 from opening dropped files in the page
-            true
-        })
+        .with_drag_drop_handler(|_| true)
         .build(&window)
         .expect("Failed to initialize WebView2");
+
+    #[cfg(target_os = "windows")]
+    let mut drop_manager = {
+        let drop_proxy = proxy.clone();
+        let mgr = win_drop::NativeDropManager::new(window.hwnd(), move |evt| match evt {
+            win_drop::NativeDropEvent::Enter(paths) => {
+                let _ = drop_proxy.send_event(UserEvent::DragEnter(classify_paths(paths)));
+            }
+            win_drop::NativeDropEvent::Leave => {
+                let _ = drop_proxy.send_event(UserEvent::DragLeave);
+            }
+            win_drop::NativeDropEvent::Drop(paths) => {
+                let _ = drop_proxy.send_event(UserEvent::Drop(classify_paths(paths)));
+            }
+        });
+
+        let tick_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            for delay_ms in [200u64, 400, 600, 1300, 2500] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if tick_proxy
+                    .send_event(UserEvent::EnsureDropTargets("startup_tick"))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                if tick_proxy
+                    .send_event(UserEvent::EnsureDropTargets("periodic"))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        mgr
+    };
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -184,27 +231,52 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                logger::log("SYSTEM", "Window close requested");
                 *control_flow = ControlFlow::Exit;
             }
+            #[cfg(target_os = "windows")]
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                drop_manager.ensure_registered("focus");
+            }
+            #[cfg(target_os = "windows")]
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                drop_manager.ensure_registered("resize");
+            }
             Event::UserEvent(user_event) => match user_event {
+                #[cfg(target_os = "windows")]
+                UserEvent::EnsureDropTargets(reason) => {
+                    drop_manager.ensure_registered(reason);
+                }
                 UserEvent::DragEnter(items) => {
                     if let Ok(json) = serde_json::to_string(&items) {
                         let script = format!(
                             "window.__onNativeDragEnter && window.__onNativeDragEnter({json});"
                         );
-                        let _ = webview.evaluate_script(&script);
+                        if let Err(e) = webview.evaluate_script(&script) {
+                            logger::log("DRAGDROP", &format!("evaluate_script DragEnter err: {e}"));
+                        }
                     }
                 }
                 UserEvent::DragLeave => {
-                    let _ = webview.evaluate_script(
+                    if let Err(e) = webview.evaluate_script(
                         "window.__onNativeDragLeave && window.__onNativeDragLeave();",
-                    );
+                    ) {
+                        logger::log("DRAGDROP", &format!("evaluate_script DragLeave err: {e}"));
+                    }
                 }
                 UserEvent::Drop(items) => {
                     if let Ok(json) = serde_json::to_string(&items) {
                         let script =
                             format!("window.__onNativeDrop && window.__onNativeDrop({json});");
-                        let _ = webview.evaluate_script(&script);
+                        if let Err(e) = webview.evaluate_script(&script) {
+                            logger::log("DRAGDROP", &format!("evaluate_script Drop err: {e}"));
+                        }
                     }
                 }
             },
