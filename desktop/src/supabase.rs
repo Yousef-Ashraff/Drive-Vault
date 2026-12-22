@@ -1850,8 +1850,19 @@ impl SupabaseBackend {
     }
 
     fn storage_delete_keys(&self, token: &str, keys: &[String]) {
+        let dummy = ProgressTracker::new();
+        let _ = self.storage_delete_keys_cancelable(token, keys, &dummy, "Removing files");
+    }
+
+    fn storage_delete_keys_cancelable(
+        &self,
+        token: &str,
+        keys: &[String],
+        progress: &ProgressTracker,
+        label: &str,
+    ) -> bool {
         if keys.is_empty() {
-            return;
+            return false;
         }
         let mut gdrive_items = Vec::new();
         let mut sb_keys = Vec::new();
@@ -1867,7 +1878,18 @@ impl SupabaseBackend {
             }
         }
 
-        if !gdrive_items.is_empty() {
+        let total = gdrive_items.len() + sb_keys.len();
+        let mut done = 0usize;
+
+        for chunk in gdrive_items.chunks(10) {
+            if progress.is_cancelled() {
+                return true;
+            }
+            progress.step(
+                done,
+                total.max(1),
+                format!("{label} ({done}/{total})..."),
+            );
             let _ = self
                 .http
                 .post(self.gdrive_proxy_url())
@@ -1875,12 +1897,21 @@ impl SupabaseBackend {
                 .header("Authorization", format!("Bearer {token}"))
                 .json(&json!({
                     "action": "delete",
-                    "items": gdrive_items
+                    "items": chunk
                 }))
                 .send();
+            done += chunk.len();
         }
 
-        if !sb_keys.is_empty() {
+        for chunk in sb_keys.chunks(25) {
+            if progress.is_cancelled() {
+                return true;
+            }
+            progress.step(
+                done,
+                total.max(1),
+                format!("{label} ({done}/{total})..."),
+            );
             let _ = self
                 .http
                 .delete(format!(
@@ -1889,9 +1920,12 @@ impl SupabaseBackend {
                 ))
                 .header("apikey", &self.config.anon_key)
                 .header("Authorization", format!("Bearer {token}"))
-                .json(&json!({ "prefixes": sb_keys }))
+                .json(&json!({ "prefixes": chunk }))
                 .send();
+            done += chunk.len();
         }
+
+        progress.is_cancelled()
     }
 
     fn log_activity(
@@ -4573,6 +4607,11 @@ impl SupabaseBackend {
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         for (idx, f) in files.iter().enumerate() {
+            if progress.is_cancelled() {
+                drop(zip);
+                let _ = fs::remove_file(destination_zip);
+                return Err(CANCELLED_ERR.to_string());
+            }
             progress.step(idx, total, &f.name);
             let bytes = self.storage_download_bytes(token, &f.storage_key)?;
             let entry_name = format!("{}/{}", folder.name, f.relative_in_folder);
@@ -4635,6 +4674,10 @@ impl SupabaseBackend {
             .map_err(|e| format!("Cannot create destination folder: {e}"))?;
 
         for (idx, f) in files.iter().enumerate() {
+            if progress.is_cancelled() {
+                let _ = fs::remove_dir_all(&dest_root);
+                return Err(CANCELLED_ERR.to_string());
+            }
             progress.step(idx, total, &f.name);
             let bytes = self.storage_download_bytes(token, &f.storage_key)?;
             let out_path = dest_root.join(&f.relative_in_folder);
@@ -4712,21 +4755,29 @@ impl SupabaseBackend {
                     .filter(|r| !is_folder_marker(r))
                     .map(|r| r.storage_key.clone())
                     .collect();
-                self.storage_delete_keys(token, &keys);
-                for (idx, r) in sub_rows.iter().enumerate() {
+                if self.storage_delete_keys_cancelable(
+                    token,
+                    &keys,
+                    progress,
+                    &format!("Removing files in '{sub_part}'"),
+                ) {
+                    return Err(CANCELLED_ERR.to_string());
+                }
+                let ids: Vec<String> = sub_rows.iter().map(|r| r.id.clone()).collect();
+                for chunk in ids.chunks(50) {
                     if progress.is_cancelled() {
                         return Err(CANCELLED_ERR.to_string());
                     }
+                    let in_list = format!("in.({})", chunk.join(","));
                     let _ = self.rest_delete(
                         token,
                         "activity_log",
                         &[
                             ("target_type", "eq.file".into()),
-                            ("target_id", format!("eq.{}", r.id)),
+                            ("target_id", in_list.clone()),
                         ],
                     );
-                    let _ = self.rest_delete(token, "files", &[("id", format!("eq.{}", r.id))]);
-                    progress.step(idx + 1, total, &r.name);
+                    let _ = self.rest_delete(token, "files", &[("id", in_list)]);
                 }
                 let disp_name = sub_part
                     .rsplit('/')
@@ -4755,20 +4806,39 @@ impl SupabaseBackend {
                 let total = files.len() + 2;
                 progress.step(0, total, "Removing files from cloud storage...");
 
-                let keys: Vec<String> = files.iter().map(|f| f.storage_key.clone()).collect();
-                self.storage_delete_keys(token, &keys);
+                let keys: Vec<String> = files
+                    .iter()
+                    .filter(|f| !is_folder_marker(f))
+                    .map(|f| f.storage_key.clone())
+                    .collect();
+                if self.storage_delete_keys_cancelable(
+                    token,
+                    &keys,
+                    progress,
+                    &format!("Deleting '{}'", folder.name),
+                ) {
+                    return Err(CANCELLED_ERR.to_string());
+                }
+                if progress.is_cancelled() {
+                    return Err(CANCELLED_ERR.to_string());
+                }
                 if self.config.storage_provider == "gdrive" {
                     self.gdrive_delete_folder(token, "*", &folder.name, false);
                 }
                 progress.step(files.len(), total, "Cleaning activity logs...");
 
-                for f in &files {
+                let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
+                for chunk in ids.chunks(50) {
+                    if progress.is_cancelled() {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                    let in_list = format!("in.({})", chunk.join(","));
                     let _ = self.rest_delete(
                         token,
                         "activity_log",
                         &[
                             ("target_type", "eq.file".into()),
-                            ("target_id", format!("eq.{}", f.id)),
+                            ("target_id", in_list),
                         ],
                     );
                 }

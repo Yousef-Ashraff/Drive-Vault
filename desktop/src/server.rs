@@ -296,8 +296,8 @@ fn backup_before_delete(
         None => get_metadata(&state.data_dir, relative_path).ok()?,
     };
 
-    // Skip local undo backup for very large items (>100 MB) to keep deletes snappy
-    if meta.size_bytes > 100 * 1024 * 1024 {
+    // Skip local undo backup for very large items (>20 MB or >25 files) so deletes start immediately & stay responsive
+    if meta.size_bytes > 20 * 1024 * 1024 || meta.file_count > 25 {
         return None;
     }
 
@@ -1899,6 +1899,13 @@ fn handle_request(state: &AppState, mut req: Request) {
                             state.undo.push_undo(&user.id, act);
                         }
                         json_response(200, &result)
+                    }
+                    Err(e) if e == CANCELLED_ERR => {
+                        logger::log("CANCEL", &format!("Delete cancelled for '{}'", body.path));
+                        json_response(
+                            200,
+                            &json!({ "cancelled": true, "message": "Delete cancelled." }),
+                        )
                     }
                     Err(e) => err_response(400, e),
                 }

@@ -4318,6 +4318,12 @@
                   })
               );
 
+              if (res && res.cancelled) {
+                showToast(res.message || "Delete cancelled.", "info");
+                await loadCurrentView();
+                return;
+              }
+
               // Close metadata drawer if it showed the deleted item or something inside it
               if (
                 state.selectedMetaPath &&
