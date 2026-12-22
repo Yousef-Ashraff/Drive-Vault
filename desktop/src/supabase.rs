@@ -1774,7 +1774,11 @@ impl SupabaseBackend {
         local_path: &Path,
         file_name: &str,
         file_size: u64,
+        progress: &ProgressTracker,
     ) -> Result<(), UploadAttemptError> {
+        if progress.is_cancelled() {
+            return Err(UploadAttemptError::Cancelled);
+        }
         let file = File::open(local_path).map_err(|e| {
             UploadAttemptError::FileTooLarge(format!("Failed to read '{}': {e}", file_name))
         })?;
@@ -1852,6 +1856,59 @@ impl SupabaseBackend {
     fn storage_delete_keys(&self, token: &str, keys: &[String]) {
         let dummy = ProgressTracker::new();
         let _ = self.storage_delete_keys_cancelable(token, keys, &dummy, "Removing files");
+    }
+
+    /// Delete cloud storage keys in small batches while updating progress (never stops early during rollback).
+    fn storage_delete_keys_with_progress(
+        &self,
+        token: &str,
+        keys: &[String],
+        progress: &ProgressTracker,
+        label: &str,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut gdrive_items = Vec::new();
+        let mut sb_keys = Vec::new();
+        for k in keys {
+            match parse_storage_key(k) {
+                StorageTarget::GDrive { account_id, file_id } => {
+                    gdrive_items.push(json!({
+                        "account_id": account_id,
+                        "file_id": file_id
+                    }));
+                }
+                StorageTarget::Supabase { key } => sb_keys.push(key),
+            }
+        }
+        let total = gdrive_items.len() + sb_keys.len();
+        let mut done = 0usize;
+        for chunk in gdrive_items.chunks(10) {
+            progress.set_rollback_status(format!("{label} ({done}/{total})..."));
+            let _ = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "action": "delete", "items": chunk }))
+                .send();
+            done += chunk.len();
+        }
+        for chunk in sb_keys.chunks(25) {
+            progress.set_rollback_status(format!("{label} ({done}/{total})..."));
+            let _ = self
+                .http
+                .delete(format!(
+                    "{}/storage/v1/object/{}",
+                    self.config.url, self.config.bucket
+                ))
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "prefixes": chunk }))
+                .send();
+            done += chunk.len();
+        }
     }
 
     fn storage_delete_keys_cancelable(
@@ -3342,6 +3399,7 @@ impl SupabaseBackend {
                             local_file,
                             &file_name,
                             size_bytes,
+                            progress,
                         )
                         .map(|()| key)
                     }
@@ -3620,14 +3678,21 @@ impl SupabaseBackend {
                             .filter(|r| !is_folder_marker(r))
                             .map(|r| r.storage_key.clone())
                             .collect();
-                        self.storage_delete_keys(&live_tok, &keys);
-                        for r in &rows {
+                        self.storage_delete_keys_with_progress(
+                            &live_tok,
+                            &keys,
+                            progress,
+                            &format!("Rolling back '{}'", folder.name),
+                        );
+                        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                        for chunk in ids.chunks(50) {
+                            let in_list = format!("in.({})", chunk.join(","));
                             let _ = self.rest_delete(
                                 &live_tok,
                                 "activity_log",
                                 &[
                                     ("target_type", "eq.file".into()),
-                                    ("target_id", format!("eq.{}", r.id)),
+                                    ("target_id", in_list),
                                 ],
                             );
                         }
@@ -3713,9 +3778,19 @@ impl SupabaseBackend {
                     Some(ex) => {
                         progress.step(0, source_files.len(), "Removing old files...");
                         let old_files = self.fetch_folder_files_rows(token, &ex.id)?;
-                        let keys: Vec<String> =
-                            old_files.iter().map(|f| f.storage_key.clone()).collect();
-                        self.storage_delete_keys(token, &keys);
+                        let keys: Vec<String> = old_files
+                            .iter()
+                            .filter(|f| !is_folder_marker(f))
+                            .map(|f| f.storage_key.clone())
+                            .collect();
+                        if self.storage_delete_keys_cancelable(
+                            token,
+                            &keys,
+                            progress,
+                            &format!("Removing old files in '{}'", ex.name),
+                        ) {
+                            return Err(CANCELLED_ERR.to_string());
+                        }
                         if self.config.storage_provider == "gdrive" {
                             self.gdrive_delete_folder(token, "*", &ex.name, true);
                         }
@@ -3759,8 +3834,14 @@ impl SupabaseBackend {
 
                 let total = source_files.len();
                 let mut copied_paths = Vec::new();
+                let mut uploaded_rels = Vec::new();
                 let mut failed_files = Vec::new();
+                let mut cancelled = false;
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
+                    if progress.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
@@ -3775,18 +3856,46 @@ impl SupabaseBackend {
                         total,
                     ) {
                         Ok((full_rel, _)) => {
+                            uploaded_rels.push(rel.clone());
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
+                        }
+                        Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                            cancelled = true;
+                            break;
                         }
                         Err(err) => {
                             crate::logger::log(
                                 "UPLOAD",
-                                &format!("apply_folder_upload[create] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                                &format!("apply_folder_upload[replace] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
                             );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
                     }
+                }
+                if cancelled {
+                    let live_tok = self.fresh_token(token);
+                    if !uploaded_rels.is_empty() {
+                        if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                            let ul: Vec<String> = uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
+                            let to_rm: Vec<&SbFileRow> = rows
+                                .iter()
+                                .filter(|r| ul.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase()))
+                                .collect();
+                            let keys: Vec<String> = to_rm
+                                .iter()
+                                .filter(|r| !is_folder_marker(r))
+                                .map(|r| r.storage_key.clone())
+                                .collect();
+                            self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back replaced files");
+                            let ids: Vec<String> = to_rm.iter().map(|r| r.id.clone()).collect();
+                            for chunk in ids.chunks(50) {
+                                let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
+                            }
+                        }
+                    }
+                    return Err(CANCELLED_ERR.to_string());
                 }
 
                 let copied = copied_paths.len();
@@ -3844,10 +3953,16 @@ impl SupabaseBackend {
                 let mut pool = self.prefetch_upload_pool(token, affinity);
 
                 let mut copied_paths = Vec::new();
+                let mut uploaded_rels = Vec::new();
                 let mut failed_files = Vec::new();
                 let mut cleaned_empty_ghost = false;
+                let mut cancelled = false;
 
                 for (idx, (local_path, rel)) in to_add.iter().enumerate() {
+                    if progress.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
@@ -3876,18 +3991,46 @@ impl SupabaseBackend {
                                     keep_id,
                                 );
                             }
+                            uploaded_rels.push(rel.clone());
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
+                        }
+                        Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                            cancelled = true;
+                            break;
                         }
                         Err(err) => {
                             crate::logger::log(
                                 "UPLOAD",
-                                &format!("apply_folder_upload[create] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                                &format!("apply_folder_upload[add_new] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
                             );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
                     }
+                }
+                if cancelled {
+                    let live_tok = self.fresh_token(token);
+                    if !uploaded_rels.is_empty() {
+                        if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                            let ul: Vec<String> = uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
+                            let to_rm: Vec<&SbFileRow> = rows
+                                .iter()
+                                .filter(|r| ul.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase()))
+                                .collect();
+                            let keys: Vec<String> = to_rm
+                                .iter()
+                                .filter(|r| !is_folder_marker(r))
+                                .map(|r| r.storage_key.clone())
+                                .collect();
+                            self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back added files");
+                            let ids: Vec<String> = to_rm.iter().map(|r| r.id.clone()).collect();
+                            for chunk in ids.chunks(50) {
+                                let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
+                            }
+                        }
+                    }
+                    return Err(CANCELLED_ERR.to_string());
                 }
 
                 let copied = copied_paths.len();
@@ -4083,9 +4226,10 @@ impl SupabaseBackend {
                         .filter(|r| !is_folder_marker(r))
                         .map(|r| r.storage_key.clone())
                         .collect();
-                    self.storage_delete_keys(&live_tok, &keys);
-                    for r in to_rm {
-                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back resumed files");
+                    let ids: Vec<String> = to_rm.iter().map(|r| r.id.clone()).collect();
+                    for chunk in ids.chunks(50) {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
                     }
                 }
             }
@@ -4287,9 +4431,10 @@ impl SupabaseBackend {
                         .filter(|r| !is_folder_marker(r))
                         .map(|r| r.storage_key.clone())
                         .collect();
-                    self.storage_delete_keys(&live_tok, &keys);
-                    for r in to_remove {
-                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back uploaded files");
+                    let ids: Vec<String> = to_remove.iter().map(|r| r.id.clone()).collect();
+                    for chunk in ids.chunks(50) {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
                     }
                 }
             }
@@ -4456,9 +4601,10 @@ impl SupabaseBackend {
                         .filter(|r| !is_folder_marker(r))
                         .map(|r| r.storage_key.clone())
                         .collect();
-                    self.storage_delete_keys(&live_tok, &keys);
-                    for r in to_remove {
-                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back uploaded files");
+                    let ids: Vec<String> = to_remove.iter().map(|r| r.id.clone()).collect();
+                    for chunk in ids.chunks(50) {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
                     }
                 }
             }
