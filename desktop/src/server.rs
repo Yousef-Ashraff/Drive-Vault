@@ -762,11 +762,13 @@ fn handle_request(state: &AppState, mut req: Request) {
         (Method::Get, "/api/access/summary") => {
             sync_access_from_cloud(state, &tok);
             let is_admin = is_user_admin(state, &tok);
+            let is_sa = crate::access_control::is_super_admin(&user.username, &user.email);
             let summary = state.access.all_summary();
             json_response(
                 200,
                 &json!({
-                    "is_admin": is_admin,
+                    "is_admin": is_admin || is_sa,
+                    "is_super_admin": is_sa,
                     "rules": summary
                 }),
             )
@@ -776,14 +778,25 @@ fn handle_request(state: &AppState, mut req: Request) {
             sync_access_from_cloud(state, &tok);
             let rel = params.get("path").cloned().unwrap_or_default();
             let is_admin = is_user_admin(state, &tok);
-            let info = state.access.get_info(&rel, &user.id, is_admin);
-            json_response(200, &json!({ "info": info, "is_admin": is_admin }))
+            let is_sa = crate::access_control::is_super_admin(&user.username, &user.email);
+            let info = state
+                .access
+                .get_info(&rel, &user.id, &user.username, &user.email, is_admin);
+            json_response(
+                200,
+                &json!({ "info": info, "is_admin": is_admin || is_sa, "is_super_admin": is_sa }),
+            )
         }
 
         (Method::Post, "/api/access/set") => match read_json_body::<AccessSetReq>(&mut req) {
             Ok(body) => {
-                if !is_user_admin(state, &tok) {
-                    err_response(403, "Only an Admin can change folder or file access permissions.")
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                if let Err(msg) = state
+                    .access
+                    .can_user_manage(&body.path, &user.username, &user.email, is_admin)
+                {
+                    err_response(403, msg)
                 } else {
                     let pw = if body.password.trim().is_empty() {
                         None
@@ -796,6 +809,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                         pw,
                         body.clear_password,
                         &user.username,
+                        &user.email,
                     );
                     if let Some(ref sb) = state.supabase {
                         let bytes = state.access.export_json_bytes();
@@ -803,7 +817,13 @@ fn handle_request(state: &AppState, mut req: Request) {
                             logger::log("ACCESS", &format!("Cloud sync access_rules warning: {e}"));
                         }
                     }
-                    let info = state.access.get_info(&body.path, &user.id, true);
+                    let info = state.access.get_info(
+                        &body.path,
+                        &user.id,
+                        &user.username,
+                        &user.email,
+                        true,
+                    );
                     json_response(
                         200,
                         &json!({
@@ -816,6 +836,22 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
             Err(e) => err_response(400, e),
         },
+
+        (Method::Post, "/api/access/reveal-password") => {
+            match read_json_body::<AccessCheckReq>(&mut req) {
+                Ok(body) => {
+                    sync_access_from_cloud(state, &tok);
+                    match state
+                        .access
+                        .reveal_password(&body.path, &user.username, &user.email)
+                    {
+                        Ok(password) => json_response(200, &json!({ "ok": true, "password": password })),
+                        Err(e) => err_response(403, e),
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
 
         (Method::Post, "/api/access/check") => match read_json_body::<AccessCheckReq>(&mut req) {
             Ok(body) => {
@@ -1080,6 +1116,14 @@ fn handle_request(state: &AppState, mut req: Request) {
                         logger::log("MTP", &format!("inspect-path: staging '{}'", body.source_path));
                         match win_shell::stage_pending_token(&body.source_path, &state.progress) {
                             Ok(pf) => pf.path().to_path_buf(),
+                            Err(e) if e == CANCELLED_ERR => {
+                                logger::log("CANCEL", "inspect-path cancelled during device staging");
+                                let _ = req.respond(json_response(
+                                    200,
+                                    &json!({ "cancelled": true, "message": "Device copy cancelled." }),
+                                ));
+                                return;
+                            }
                             Err(e) => {
                                 logger::log("MTP", &format!("inspect-path staging ERROR: {e}"));
                                 let _ = req.respond(err_response(400, e));
@@ -1813,6 +1857,19 @@ fn handle_request(state: &AppState, mut req: Request) {
 
         (Method::Post, "/api/delete") => match read_json_body::<DeleteReq>(&mut req) {
             Ok(body) => {
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                let chk = state.access.check_access(
+                    &body.path,
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    is_admin,
+                );
+                if !chk.allowed {
+                    let _ = req.respond(err_access_denied(&chk.reason, chk.requires_password));
+                    return;
+                }
                 let backup = backup_before_delete(state, &tok, &body.path, &user.username);
                 let res = match state.supabase {
                     Some(ref sb) => {

@@ -1780,7 +1780,7 @@
     view: "drive", // "drive" | "admin"
     adminMembers: [],
     adminMemberFilter: "",
-    adminStorage: { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
+    adminStorage: { is_admin: false, is_super_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
     logFile: "",
     accessRules: {},
   };
@@ -3015,6 +3015,13 @@
       if (typeof data.is_admin === "boolean") {
         state.adminStorage.is_admin = data.is_admin;
       }
+      if (typeof data.is_super_admin === "boolean") {
+        state.adminStorage.is_super_admin = data.is_super_admin;
+        const adminBtn = $("btn-admin-page");
+        if (adminBtn && data.is_super_admin) {
+          adminBtn.textContent = "Super Admin";
+        }
+      }
     } catch {}
   }
 
@@ -3029,6 +3036,12 @@
         return;
       }
       if (chk && chk.requires_password) {
+        const revealHtml = chk.can_reveal_password
+          ? `<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+               <button type="button" id="btn-unlock-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show Password</button>
+               <code id="unlock-revealed-pw" class="hidden" style="background:#f1f5f9;padding:4px 8px;border-radius:6px;user-select:text;font-weight:700"></code>
+             </div>`
+          : "";
         openModal({
           title: "Password Required",
           bodyHtml: `
@@ -3038,6 +3051,7 @@
             <div class="form-group">
               <label for="unlock-pw-input">Enter Password</label>
               <input id="unlock-pw-input" type="password" placeholder="Password..." />
+              ${revealHtml}
             </div>
             <div id="unlock-pw-err" class="alert-box alert-danger hidden"></div>
           `,
@@ -3074,6 +3088,33 @@
           ],
         });
         setTimeout(() => {
+          const revBtn = $("btn-unlock-reveal-pw");
+          if (revBtn) {
+            revBtn.onclick = async () => {
+              revBtn.disabled = true;
+              try {
+                const res = await api("/api/access/reveal-password", {
+                  method: "POST",
+                  body: JSON.stringify({ path: relPath }),
+                });
+                const out = $("unlock-revealed-pw");
+                if (out) {
+                  out.textContent = res.password || "";
+                  out.classList.remove("hidden");
+                }
+                const inp = $("unlock-pw-input");
+                if (inp && !inp.value) inp.value = res.password || "";
+                revBtn.textContent = "Password Revealed";
+              } catch (err) {
+                const errEl = $("unlock-pw-err");
+                if (errEl) {
+                  errEl.textContent = err.message;
+                  errEl.classList.remove("hidden");
+                }
+                revBtn.disabled = false;
+              }
+            };
+          }
           const inp = $("unlock-pw-input");
           if (inp) {
             inp.focus();
@@ -3107,7 +3148,17 @@
         api(`/api/access/info?path=${encodeURIComponent(relPath)}`),
         api("/api/admin/members").catch(() => ({ members: [] })),
       ]);
-      const info = infoRes.info || { allowed_users: [], has_password: false };
+      const info = infoRes.info || { allowed_users: [], has_password: false, can_manage: true, can_reveal_password: false };
+      const canManage = info.can_manage !== false;
+      const ownerNotice = !canManage
+        ? `<div class="alert-box alert-danger" style="margin-bottom:12px">Locked by <strong>${esc(info.locked_by_user || "another Admin")}</strong>. Only the lock owner or the <strong>Super Admin</strong> can change these restrictions or password.</div>`
+        : (info.locked_by_user ? `<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">Lock owner: <strong>${esc(info.locked_by_user)}</strong></div>` : "");
+      const revealBlock = info.has_password && info.can_reveal_password
+        ? `<div style="margin:8px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+             <button type="button" id="btn-acl-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show Current Password</button>
+             <code id="acl-revealed-pw" class="hidden" style="background:#f1f5f9;padding:4px 8px;border-radius:6px;user-select:text;font-weight:700"></code>
+           </div>`
+        : "";
       const allowedSet = new Set((info.allowed_users || []).map((u) => String(u).toLowerCase()));
       const members = membersRes.members || [];
 
@@ -3116,8 +3167,8 @@
             const uname = String(m.username || "").toLowerCase();
             const checked = allowedSet.has(uname) || allowedSet.has(String(m.email || "").toLowerCase());
             return `
-              <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:pointer">
-                <input type="checkbox" class="acl-user-cb" value="${esc(uname)}" ${checked ? "checked" : ""} />
+              <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:${canManage ? "pointer" : "default"}">
+                <input type="checkbox" class="acl-user-cb" value="${esc(uname)}" ${checked ? "checked" : ""} ${canManage ? "" : "disabled"} />
                 <span style="font-weight:600">${esc(m.username)}</span>
                 <span style="font-size:12px;color:var(--text-muted)">${esc(m.email || "")}${m.is_admin ? " · Admin" : ""}</span>
               </label>
@@ -3125,16 +3176,54 @@
           }).join("")
         : `<p style="font-size:13px;color:var(--text-muted)">No members list available in Local mode.</p>`;
 
+      const buttons = [{ label: canManage ? "Cancel" : "Close", cls: "btn-secondary", onClick: closeModal }];
+      if (canManage) {
+        buttons.push({
+          label: "Save Access",
+          cls: "btn-primary",
+          onClick: async (btn) => {
+            btn.disabled = true;
+            const errEl = $("acl-err");
+            errEl.classList.add("hidden");
+            try {
+              const selectedUsers = Array.from(document.querySelectorAll(".acl-user-cb:checked")).map((el) => el.value);
+              const pw = ($("acl-password-input").value || "").trim();
+              const clearPw = Boolean($("acl-clear-pw") && $("acl-clear-pw").checked);
+              const res = await api("/api/access/set", {
+                method: "POST",
+                body: JSON.stringify({
+                  path: relPath,
+                  allowed_users: selectedUsers,
+                  password: pw,
+                  clear_password: clearPw,
+                }),
+              });
+              closeModal();
+              showToast(res.message || "Access permissions saved.", "success");
+              await loadCurrentView();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove("hidden");
+            } finally {
+              btn.disabled = false;
+            }
+          },
+        });
+      }
+
       openModal({
         title: `Access & Password — ${displayName}`,
         bodyHtml: `
+          ${ownerNotice}
           <div style="margin-bottom:14px">
             <div style="font-weight:700;font-size:13px;margin-bottom:6px">Who can open or download?</div>
             <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px">
-              Check specific users below. Leave all unchecked to allow <strong>everyone</strong>. Admins always have access.
+              Check specific users below. Leave all unchecked to allow <strong>everyone</strong>. The lock owner &amp; Super Admin always have access.
             </p>
             <div style="max-height:170px;overflow:auto">${membersHtml}</div>
           </div>
+          ${revealBlock}
+          ${canManage ? `
           <div class="form-group">
             <label for="acl-password-input">
               Folder / File Password ${info.has_password ? '<span style="color:#b45309;font-size:12px">(currently protected)</span>' : '<span style="color:var(--text-muted);font-size:12px">(optional)</span>'}
@@ -3145,44 +3234,39 @@
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--danger);cursor:pointer;margin-bottom:8px">
               <input id="acl-clear-pw" type="checkbox" /> Remove password protection
             </label>
-          ` : ""}
+          ` : ""}` : ""}
           <div id="acl-err" class="alert-box alert-danger hidden"></div>
         `,
-        buttons: [
-          { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
-          {
-            label: "Save Access",
-            cls: "btn-primary",
-            onClick: async (btn) => {
-              btn.disabled = true;
+        buttons,
+      });
+
+      setTimeout(() => {
+        const revBtn = $("btn-acl-reveal-pw");
+        if (revBtn) {
+          revBtn.onclick = async () => {
+            revBtn.disabled = true;
+            try {
+              const res = await api("/api/access/reveal-password", {
+                method: "POST",
+                body: JSON.stringify({ path: relPath }),
+              });
+              const out = $("acl-revealed-pw");
+              if (out) {
+                out.textContent = res.password || "";
+                out.classList.remove("hidden");
+              }
+              revBtn.textContent = "Password Revealed";
+            } catch (err) {
               const errEl = $("acl-err");
-              errEl.classList.add("hidden");
-              try {
-                const selectedUsers = Array.from(document.querySelectorAll(".acl-user-cb:checked")).map((el) => el.value);
-                const pw = ($("acl-password-input").value || "").trim();
-                const clearPw = Boolean($("acl-clear-pw") && $("acl-clear-pw").checked);
-                const res = await api("/api/access/set", {
-                  method: "POST",
-                  body: JSON.stringify({
-                    path: relPath,
-                    allowed_users: selectedUsers,
-                    password: pw,
-                    clear_password: clearPw,
-                  }),
-                });
-                closeModal();
-                showToast(res.message || "Access permissions saved.", "success");
-                await loadCurrentView();
-              } catch (err) {
+              if (errEl) {
                 errEl.textContent = err.message;
                 errEl.classList.remove("hidden");
-              } finally {
-                btn.disabled = false;
               }
-            },
-          },
-        ],
-      });
+              revBtn.disabled = false;
+            }
+          };
+        }
+      }, 40);
     } catch (err) {
       showErrorModal("Access Control Error", err.message);
     }
@@ -4886,6 +4970,10 @@
                 body: JSON.stringify({ source_path: f.path }),
               })
           );
+          if (data && data.cancelled) {
+            showToast(data.message || "Operation cancelled.", "info");
+            continue;
+          }
           await handleFolderInspection(data.inspection);
         } catch (err) {
           showErrorModal("Dropped Folder Error", err.message);

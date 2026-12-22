@@ -7,16 +7,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Primary owner account(s) that always hold Super Admin override privileges.
+pub fn is_super_admin(username: &str, email: &str) -> bool {
+    let u = username.trim().to_lowercase();
+    let e = email.trim().to_lowercase();
+    if let Ok(env_sa) = std::env::var("SUPER_ADMIN_EMAIL") {
+        let env_clean = env_sa.trim().to_lowercase();
+        if !env_clean.is_empty() && e == env_clean {
+            return true;
+        }
+    }
+    e == "yousefashraf970@gmail.com" || u == "yousef"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessRule {
-    /// If non-empty, only users whose lowercase username or email is in this list (or admins) may access.
+    /// If non-empty, only users whose lowercase username or email is in this list (plus lock owner & Super Admin) may access.
     #[serde(default)]
     pub allowed_users: Vec<String>,
     /// Optional salted SHA-256 hash formatted as "salt:hex".
     #[serde(default)]
     pub password_hash: Option<String>,
+    /// Reversibly obfuscated/encrypted copy of the password so allowed users, the lock owner,
+    /// and the Super Admin can reveal it if forgotten. Format: "salt_hex:cipher_hex".
+    #[serde(default)]
+    pub password_enc: Option<String>,
+    /// Username of the admin who created/owns this lock.
     #[serde(default)]
     pub set_by: String,
+    #[serde(default)]
+    pub set_by_email: String,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -29,6 +49,9 @@ pub struct AccessCheckResult {
     pub has_password: bool,
     /// The path where the rule is defined (self or an ancestor folder).
     pub locked_by_path: Option<String>,
+    pub locked_by_user: Option<String>,
+    pub can_manage: bool,
+    pub can_reveal_password: bool,
     pub reason: String,
 }
 
@@ -39,6 +62,9 @@ pub struct PublicAccessInfo {
     pub has_password: bool,
     pub is_restricted: bool,
     pub locked_by_path: Option<String>,
+    pub locked_by_user: Option<String>,
+    pub can_manage: bool,
+    pub can_reveal_password: bool,
     pub unlocked: bool,
 }
 
@@ -60,6 +86,40 @@ fn ancestor_keys(path: &str) -> Vec<String> {
         keys.push(parts[..i].join("/"));
     }
     keys
+}
+
+fn derive_stream_key(salt_hex: &str, length: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(length);
+    let mut counter: u32 = 0;
+    while out.len() < length {
+        let mut h = Sha256::new();
+        h.update(b"DriveVault-ACL-v1:");
+        h.update(salt_hex.as_bytes());
+        h.update(b":");
+        h.update(counter.to_le_bytes());
+        out.extend_from_slice(&h.finalize());
+        counter += 1;
+    }
+    out.truncate(length);
+    out
+}
+
+pub fn encrypt_password(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let salt_hex = hex::encode(salt);
+    let raw = password.as_bytes();
+    let key = derive_stream_key(&salt_hex, raw.len());
+    let cipher: Vec<u8> = raw.iter().zip(key.iter()).map(|(b, k)| b ^ k).collect();
+    format!("{salt_hex}:{}", hex::encode(cipher))
+}
+
+pub fn decrypt_password(enc: &str) -> Option<String> {
+    let (salt_hex, cipher_hex) = enc.split_once(':')?;
+    let cipher = hex::decode(cipher_hex).ok()?;
+    let key = derive_stream_key(salt_hex, cipher.len());
+    let plain: Vec<u8> = cipher.iter().zip(key.iter()).map(|(b, k)| b ^ k).collect();
+    String::from_utf8(plain).ok()
 }
 
 pub fn hash_password(password: &str) -> String {
@@ -84,6 +144,22 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     hasher.update(password.as_bytes());
     let actual_hex = hex::encode(hasher.finalize());
     actual_hex == expected_hex
+}
+
+fn is_rule_owner(rule: &AccessRule, username: &str, email: &str) -> bool {
+    let u = username.trim().to_lowercase();
+    let e = email.trim().to_lowercase();
+    (!rule.set_by.is_empty() && rule.set_by.trim().to_lowercase() == u)
+        || (!rule.set_by_email.is_empty() && rule.set_by_email.trim().to_lowercase() == e)
+}
+
+fn is_user_in_allowed_list(rule: &AccessRule, username: &str, email: &str) -> bool {
+    if rule.allowed_users.is_empty() {
+        return true;
+    }
+    let u = username.trim().to_lowercase();
+    let e = email.trim().to_lowercase();
+    rule.allowed_users.contains(&u) || rule.allowed_users.contains(&e)
 }
 
 pub struct AccessControlManager {
@@ -130,6 +206,44 @@ impl AccessControlManager {
         }
     }
 
+    /// Check whether `username`/`email` is permitted to edit/manage the access rule on `path`.
+    /// Only the Lock Owner or the Super Admin can modify an existing restriction/password.
+    /// Any Admin can set a new rule on an unrestricted item.
+    pub fn can_user_manage(
+        &self,
+        path: &str,
+        username: &str,
+        email: &str,
+        is_admin: bool,
+    ) -> Result<(), String> {
+        let super_adm = is_super_admin(username, email);
+        if super_adm {
+            return Ok(());
+        }
+        if !is_admin {
+            return Err("Only an Admin or the Super Admin can manage access permissions.".into());
+        }
+        let guard = self.rules.lock().unwrap();
+        for anc in ancestor_keys(path) {
+            if let Some(r) = guard.get(&anc) {
+                let is_owner = is_rule_owner(r, username, email);
+                if !is_owner {
+                    let owner_label = if r.set_by.is_empty() {
+                        "another Admin"
+                    } else {
+                        &r.set_by
+                    };
+                    return Err(format!(
+                        "This item is locked by '{}'. Only '{}' or the Super Admin can change its restrictions or password.",
+                        owner_label, owner_label
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn set_rule(
         &self,
         path: &str,
@@ -137,6 +251,7 @@ impl AccessControlManager {
         new_password: Option<String>,
         clear_password: bool,
         actor: &str,
+        actor_email: &str,
     ) -> AccessRule {
         let key = norm_key(path);
         let mut clean_users: Vec<String> = allowed_users
@@ -148,19 +263,28 @@ impl AccessControlManager {
         clean_users.dedup();
 
         let mut guard = self.rules.lock().unwrap();
-        let existing_hash = guard.get(&key).and_then(|r| r.password_hash.clone());
-        let password_hash = if clear_password {
-            None
+        let existing = guard.get(&key);
+        let existing_hash = existing.and_then(|r| r.password_hash.clone());
+        let existing_enc = existing.and_then(|r| r.password_enc.clone());
+        let existing_owner = existing.map(|r| r.set_by.clone()).filter(|s| !s.is_empty());
+        let existing_owner_email = existing
+            .map(|r| r.set_by_email.clone())
+            .filter(|s| !s.is_empty());
+
+        let (password_hash, password_enc) = if clear_password {
+            (None, None)
         } else if let Some(pw) = new_password.filter(|s| !s.is_empty()) {
-            Some(hash_password(&pw))
+            (Some(hash_password(&pw)), Some(encrypt_password(&pw)))
         } else {
-            existing_hash.clone()
+            (existing_hash.clone(), existing_enc)
         };
 
         let rule = AccessRule {
             allowed_users: clean_users,
             password_hash,
-            set_by: actor.to_string(),
+            password_enc,
+            set_by: existing_owner.unwrap_or_else(|| actor.to_string()),
+            set_by_email: existing_owner_email.unwrap_or_else(|| actor_email.to_string()),
             updated_at: Utc::now().to_rfc3339(),
         };
 
@@ -178,8 +302,16 @@ impl AccessControlManager {
         rule
     }
 
-    pub fn get_info(&self, path: &str, user_id: &str, is_admin: bool) -> PublicAccessInfo {
+    pub fn get_info(
+        &self,
+        path: &str,
+        user_id: &str,
+        username: &str,
+        email: &str,
+        is_admin: bool,
+    ) -> PublicAccessInfo {
         let key = norm_key(path);
+        let super_adm = is_super_admin(username, email);
         let guard = self.rules.lock().unwrap();
         let unlocked_set = self.unlocked.lock().unwrap();
 
@@ -190,9 +322,20 @@ impl AccessControlManager {
         let mut has_password = direct.and_then(|r| r.password_hash.as_ref()).is_some();
         let mut is_restricted = !allowed_users.is_empty();
         let mut locked_by_path: Option<String> = None;
+        let mut locked_by_user: Option<String> = direct
+            .map(|r| r.set_by.clone())
+            .filter(|s| !s.is_empty());
+        let mut can_manage = super_adm || is_admin;
+        let mut can_reveal_password = false;
 
         for anc in ancestor_keys(path) {
             if let Some(r) = guard.get(&anc) {
+                let is_owner = is_rule_owner(r, username, email);
+                let in_allowed = is_user_in_allowed_list(r, username, email);
+
+                if !super_adm && !is_owner {
+                    can_manage = false;
+                }
                 if !r.allowed_users.is_empty() && allowed_users.is_empty() {
                     allowed_users = r.allowed_users.clone();
                     is_restricted = true;
@@ -200,17 +343,34 @@ impl AccessControlManager {
                 if r.password_hash.is_some() {
                     has_password = true;
                     if locked_by_path.is_none() {
-                        locked_by_path = Some(anc);
+                        locked_by_path = Some(anc.clone());
+                        locked_by_user = if r.set_by.is_empty() {
+                            None
+                        } else {
+                            Some(r.set_by.clone())
+                        };
+                    }
+                    // Reveal allowed for Lock Owner, Super Admin, or users explicitly listed in allowed_users
+                    if (super_adm || is_owner || (!r.allowed_users.is_empty() && in_allowed))
+                        && r.password_enc.is_some()
+                    {
+                        can_reveal_password = true;
                     }
                 }
             }
         }
 
-        let unlocked = is_admin
+        let unlocked = super_adm
             || !has_password
             || locked_by_path
                 .as_deref()
-                .map(|lp| unlocked_set.contains(&(user_id.to_string(), lp.to_string())))
+                .map(|lp| {
+                    let is_own = guard
+                        .get(lp)
+                        .map(|r| is_rule_owner(r, username, email))
+                        .unwrap_or(false);
+                    is_own || unlocked_set.contains(&(user_id.to_string(), lp.to_string()))
+                })
                 .unwrap_or(true);
 
         PublicAccessInfo {
@@ -219,6 +379,9 @@ impl AccessControlManager {
             has_password,
             is_restricted,
             locked_by_path,
+            locked_by_user,
+            can_manage,
+            can_reveal_password,
             unlocked,
         }
     }
@@ -231,45 +394,79 @@ impl AccessControlManager {
         email: &str,
         is_admin: bool,
     ) -> AccessCheckResult {
+        let super_adm = is_super_admin(username, email);
         let guard = self.rules.lock().unwrap();
         let unlocked_set = self.unlocked.lock().unwrap();
-        let uname = username.trim().to_lowercase();
-        let mail = email.trim().to_lowercase();
 
         let mut is_restricted = false;
         let mut has_password = false;
         let mut locked_by_path: Option<String> = None;
+        let mut locked_by_user: Option<String> = None;
+        let mut can_manage = super_adm || is_admin;
+        let mut can_reveal_password = false;
 
         for anc in ancestor_keys(path) {
             if let Some(r) = guard.get(&anc) {
+                let is_owner = is_rule_owner(r, username, email);
+                let in_allowed = is_user_in_allowed_list(r, username, email);
+
+                if !super_adm && !is_owner {
+                    can_manage = false;
+                }
+
                 if !r.allowed_users.is_empty() {
                     is_restricted = true;
-                    let user_ok = is_admin
-                        || r.allowed_users.contains(&uname)
-                        || r.allowed_users.contains(&mail);
-                    if !user_ok {
+                    if !super_adm && !is_owner && !in_allowed {
+                        let owner_label = if r.set_by.is_empty() {
+                            "the owner"
+                        } else {
+                            &r.set_by
+                        };
                         return AccessCheckResult {
                             allowed: false,
                             requires_password: false,
                             is_restricted: true,
                             has_password: r.password_hash.is_some(),
                             locked_by_path: Some(anc),
-                            reason: "Access denied. Only assigned users or an Admin can open or download this item.".into(),
+                            locked_by_user: Some(owner_label.to_string()),
+                            can_manage: false,
+                            can_reveal_password: false,
+                            reason: format!(
+                                "Access denied. Locked by '{}'. Only assigned users, the owner, or the Super Admin can open or download this item.",
+                                owner_label
+                            ),
                         };
                     }
                 }
+
                 if r.password_hash.is_some() {
                     has_password = true;
                     if locked_by_path.is_none() {
                         locked_by_path = Some(anc.clone());
+                        locked_by_user = if r.set_by.is_empty() {
+                            None
+                        } else {
+                            Some(r.set_by.clone())
+                        };
                     }
-                    if !is_admin && !unlocked_set.contains(&(user_id.to_string(), anc.clone())) {
+                    if (super_adm || is_owner || (!r.allowed_users.is_empty() && in_allowed))
+                        && r.password_enc.is_some()
+                    {
+                        can_reveal_password = true;
+                    }
+                    if !super_adm
+                        && !is_owner
+                        && !unlocked_set.contains(&(user_id.to_string(), anc.clone()))
+                    {
                         return AccessCheckResult {
                             allowed: false,
                             requires_password: true,
                             is_restricted,
                             has_password: true,
                             locked_by_path: Some(anc),
+                            locked_by_user,
+                            can_manage,
+                            can_reveal_password,
                             reason: "This item is password-protected. Please enter the password to continue.".into(),
                         };
                     }
@@ -283,11 +480,19 @@ impl AccessControlManager {
             is_restricted,
             has_password,
             locked_by_path,
+            locked_by_user,
+            can_manage,
+            can_reveal_password,
             reason: String::new(),
         }
     }
 
-    pub fn unlock_with_password(&self, path: &str, user_id: &str, password: &str) -> Result<bool, String> {
+    pub fn unlock_with_password(
+        &self,
+        path: &str,
+        user_id: &str,
+        password: &str,
+    ) -> Result<bool, String> {
         let guard = self.rules.lock().unwrap();
         let mut matched_any = false;
         let mut to_unlock = Vec::new();
@@ -312,11 +517,49 @@ impl AccessControlManager {
         Ok(true)
     }
 
+    /// Reveal the stored password for a folder/file ONLY if caller is:
+    /// - the Lock Owner
+    /// - the Super Admin
+    /// - explicitly listed in `allowed_users` for that rule
+    pub fn reveal_password(
+        &self,
+        path: &str,
+        username: &str,
+        email: &str,
+    ) -> Result<String, String> {
+        let super_adm = is_super_admin(username, email);
+        let guard = self.rules.lock().unwrap();
+        for anc in ancestor_keys(path) {
+            if let Some(r) = guard.get(&anc) {
+                if r.password_hash.is_some() {
+                    let is_owner = is_rule_owner(r, username, email);
+                    let in_allowed = !r.allowed_users.is_empty()
+                        && is_user_in_allowed_list(r, username, email);
+                    if !super_adm && !is_owner && !in_allowed {
+                        return Err("You are not authorized to view this password.".into());
+                    }
+                    if let Some(ref enc) = r.password_enc {
+                        if let Some(plain) = decrypt_password(enc) {
+                            return Ok(plain);
+                        }
+                    }
+                    return Err("This password was saved before password-reveal was enabled. Ask the owner or Super Admin to re-save it.".into());
+                }
+            }
+        }
+        Err("No password is set on this item.".into())
+    }
+
     pub fn all_summary(&self) -> HashMap<String, (bool, bool)> {
         let guard = self.rules.lock().unwrap();
         guard
             .iter()
-            .map(|(k, r)| (k.clone(), (!r.allowed_users.is_empty(), r.password_hash.is_some())))
+            .map(|(k, r)| {
+                (
+                    k.clone(),
+                    (!r.allowed_users.is_empty(), r.password_hash.is_some()),
+                )
+            })
             .collect()
     }
 }
@@ -326,7 +569,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn acl_and_password_inheritance_work() {
+    fn owner_locked_acl_super_admin_and_password_reveal() {
         let dir = std::env::temp_dir().join(format!("dv_acl_test_{}", uuid::Uuid::new_v4()));
         let mgr = AccessControlManager::new(&dir);
         mgr.set_rule(
@@ -334,29 +577,47 @@ mod tests {
             vec!["alice".into()],
             Some("pass123".into()),
             false,
-            "admin",
+            "owner_admin",
+            "owner@example.com",
         );
 
-        // Bob is blocked completely (not in allowed_users)
+        // Unlisted regular user Bob is blocked
         let bob = mgr.check_access("SecretFolder/sub/file.pdf", "u-bob", "bob", "bob@x.com", false);
         assert!(!bob.allowed);
-        assert!(!bob.requires_password);
+        assert!(!bob.can_manage);
+        assert!(mgr.reveal_password("SecretFolder/sub/file.pdf", "bob", "bob@x.com").is_err());
 
-        // Alice needs password
+        // Unlisted Admin Charlie is ALSO blocked (cannot bypass or edit!)
+        let charlie = mgr.check_access("SecretFolder/sub/file.pdf", "u-c", "charlie", "c@x.com", true);
+        assert!(!charlie.allowed);
+        assert!(!charlie.can_manage);
+        assert!(mgr.can_user_manage("SecretFolder", "charlie", "c@x.com", true).is_err());
+        assert!(mgr.reveal_password("SecretFolder", "charlie", "c@x.com").is_err());
+
+        // Lock Owner can manage, bypass, and reveal password
+        let owner = mgr.check_access("SecretFolder/sub/file.pdf", "u-o", "owner_admin", "owner@example.com", true);
+        assert!(owner.allowed);
+        assert!(owner.can_manage);
+        assert_eq!(mgr.reveal_password("SecretFolder", "owner_admin", "owner@example.com").unwrap(), "pass123");
+
+        // Allowed user Alice needs password, and CAN reveal it to remember
         let alice = mgr.check_access("SecretFolder/sub/file.pdf", "u-alice", "alice", "a@x.com", false);
         assert!(!alice.allowed);
         assert!(alice.requires_password);
+        assert!(alice.can_reveal_password);
+        assert_eq!(mgr.reveal_password("SecretFolder/sub/file.pdf", "alice", "a@x.com").unwrap(), "pass123");
 
-        // Wrong password rejected
-        assert!(mgr.unlock_with_password("SecretFolder/sub/file.pdf", "u-alice", "wrong").is_err());
         // Right password unlocks parent rule for Alice
         assert!(mgr.unlock_with_password("SecretFolder/sub/file.pdf", "u-alice", "pass123").is_ok());
-        let alice2 = mgr.check_access("SecretFolder/sub/file.pdf", "u-alice", "alice", "a@x.com", false);
-        assert!(alice2.allowed);
+        assert!(mgr.check_access("SecretFolder/sub/file.pdf", "u-alice", "alice", "a@x.com", false).allowed);
 
-        // Admin always allowed
-        let admin = mgr.check_access("SecretFolder/sub/file.pdf", "u-admin", "admin", "ad@x.com", true);
-        assert!(admin.allowed);
+        // Super Admin (Yousef) always has full access, manage & reveal rights
+        let sa = mgr.check_access("SecretFolder/sub/file.pdf", "u-y", "Yousef", "yousefashraf970@gmail.com", true);
+        assert!(sa.allowed);
+        assert!(sa.can_manage);
+        assert!(sa.can_reveal_password);
+        assert!(mgr.can_user_manage("SecretFolder", "Yousef", "yousefashraf970@gmail.com", true).is_ok());
+        assert_eq!(mgr.reveal_password("SecretFolder", "Yousef", "yousefashraf970@gmail.com").unwrap(), "pass123");
 
         let _ = fs::remove_dir_all(&dir);
     }

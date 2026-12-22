@@ -422,6 +422,14 @@ mod imp {
         progress.step(0, 0, "Reading folder contents from device...");
         log("MTP", &format!("Staging virtual folder '{name}' into '{}'", staged_path.display()));
 
+        struct FinishGuard<'a>(&'a ProgressTracker);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        let _finish_guard = FinishGuard(progress);
+
         let mut files_done = 0usize;
         let mut total_bytes = 0u64;
         let mut failed = Vec::new();
