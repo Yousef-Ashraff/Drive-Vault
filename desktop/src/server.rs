@@ -772,7 +772,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                         0,
                     );
                     let res = match state.supabase {
-                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path),
+                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path, &state.progress),
                         None => inspect_folder_upload(&state.data_dir, &folder_path),
                     };
                     match res {
@@ -801,7 +801,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                         0,
                     );
                     let res = match state.supabase {
-                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path),
+                        Some(ref sb) => sb.inspect_folder_upload(&tok, &folder_path, &state.progress),
                         None => inspect_folder_upload(&state.data_dir, &folder_path),
                     };
                     match res {

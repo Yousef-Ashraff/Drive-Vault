@@ -1,10 +1,10 @@
 use chrono::{DateTime, Local, Utc};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Body, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::metadata::ActivityEvent;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{normalize_text, score_candidate, RecentSearchEntry, SearchSuggestion};
 use crate::storage::{
-    build_storage_usage, format_size, hash_file, make_storage_breakdown, snapshot_folder,
+    build_storage_usage, format_size, hash_file, make_storage_breakdown,
     validate_folder_name, DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderItem,
     FolderUploadInspection, FolderUploadResult, ItemMetadata, StorageBreakdown, StorageUsage,
 };
@@ -35,6 +35,8 @@ pub struct SupabaseConfig {
 #[derive(Debug, Clone)]
 pub struct SupabaseSession {
     pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
     pub user: PublicUser,
 }
 
@@ -81,6 +83,8 @@ pub fn parse_storage_key(storage_key: &str) -> StorageTarget {
 const SAFETY_BUFFER_BYTES: u64 = 5 * 1024 * 1024; // 5 MB safety headroom
 const SUPABASE_FREE_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB Free plan cap
 const UPLOAD_MAX_RETRIES: usize = 5;
+const GDRIVE_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MB (multiple of 256 KiB)
+const CHUNK_MAX_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PoolTarget {
@@ -184,15 +188,22 @@ impl UploadPool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum UploadAttemptError {
+    /// Account/storage out of space — mark this storage unavailable for the rest of this upload.
+    QuotaFull(String),
+    /// Single file rejected (e.g. > 50 MB Supabase cap) — skip this storage for THIS file only.
+    FileTooLarge(String),
+    /// Auth/config/non-retryable error on this storage — mark this storage unavailable.
     Permanent(String),
+    /// Network, timeout, 429, 5xx, or Google 403 rate limit — retry with backoff.
     Transient(String),
 }
 
 pub struct SupabaseBackend {
     pub config: SupabaseConfig,
     http: Client,
+    upload_http: Client,
     sessions: Mutex<HashMap<String, SupabaseSession>>,
     gdrive_accounts: Mutex<Vec<GDriveAccountInfo>>,
 }
@@ -422,12 +433,19 @@ pub fn load_supabase_config(project_root: &Path) -> Option<SupabaseConfig> {
 impl SupabaseBackend {
     pub fn new(config: SupabaseConfig) -> Self {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
             .build()
             .expect("Failed to initialize HTTP client");
+        let upload_http = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .expect("Failed to initialize upload HTTP client");
         Self {
             config,
             http,
+            upload_http,
             sessions: Mutex::new(HashMap::new()),
             gdrive_accounts: Mutex::new(Vec::new()),
         }
@@ -580,10 +598,22 @@ impl SupabaseBackend {
             created_at,
         };
 
+        let refresh_token = v
+            .get("refresh_token")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let expires_at = v
+            .get("expires_in")
+            .and_then(|x| x.as_i64())
+            .map(|sec| Utc::now().timestamp() + sec);
+
         self.sessions.lock().unwrap().insert(
             access_token.clone(),
             SupabaseSession {
                 access_token: access_token.clone(),
+                refresh_token,
+                expires_at,
                 user: public_user.clone(),
             },
         );
@@ -686,10 +716,22 @@ impl SupabaseBackend {
             created_at,
         };
 
+        let refresh_token = v
+            .get("refresh_token")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let expires_at = v
+            .get("expires_in")
+            .and_then(|x| x.as_i64())
+            .map(|sec| Utc::now().timestamp() + sec);
+
         self.sessions.lock().unwrap().insert(
             access_token.clone(),
             SupabaseSession {
                 access_token: access_token.clone(),
+                refresh_token,
+                expires_at,
                 user: public_user.clone(),
             },
         );
@@ -701,7 +743,70 @@ impl SupabaseBackend {
     }
 
     pub fn get_session(&self, token: &str) -> Option<SupabaseSession> {
-        self.sessions.lock().unwrap().get(token).cloned()
+        let found = {
+            let guard = self.sessions.lock().unwrap();
+            if let Some(s) = guard.get(token) {
+                Some((token.to_string(), s.clone()))
+            } else {
+                guard
+                    .iter()
+                    .find(|(_, s)| s.access_token == token)
+                    .map(|(k, s)| (k.clone(), s.clone()))
+            }
+        }?;
+
+        let (key, mut sess) = found;
+        let now = Utc::now().timestamp();
+        let needs_refresh = sess
+            .expires_at
+            .map(|exp| now + 120 >= exp)
+            .unwrap_or(false);
+
+        if needs_refresh {
+            if let Some(ref rt) = sess.refresh_token {
+                if let Ok(resp) = self
+                    .http
+                    .post(format!(
+                        "{}/auth/v1/token?grant_type=refresh_token",
+                        self.config.url
+                    ))
+                    .header("apikey", &self.config.anon_key)
+                    .json(&json!({ "refresh_token": rt }))
+                    .send()
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<Value>() {
+                            if let Some(new_at) = v.get("access_token").and_then(|x| x.as_str()) {
+                                if !new_at.is_empty() {
+                                    sess.access_token = new_at.to_string();
+                                    if let Some(new_rt) =
+                                        v.get("refresh_token").and_then(|x| x.as_str())
+                                    {
+                                        if !new_rt.is_empty() {
+                                            sess.refresh_token = Some(new_rt.to_string());
+                                        }
+                                    }
+                                    if let Some(exp_in) =
+                                        v.get("expires_in").and_then(|x| x.as_i64())
+                                    {
+                                        sess.expires_at = Some(Utc::now().timestamp() + exp_in);
+                                    }
+                                    self.sessions.lock().unwrap().insert(key, sess.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(sess)
+    }
+
+    fn fresh_token(&self, token: &str) -> String {
+        self.get_session(token)
+            .map(|s| s.access_token)
+            .unwrap_or_else(|| token.to_string())
     }
 
     pub fn sign_out(&self, token: &str) {
@@ -1304,25 +1409,93 @@ impl SupabaseBackend {
 
     fn classify_http_error(status: u16, msg: String) -> UploadAttemptError {
         let lower = msg.to_lowercase();
-        let is_permanent = status == 400
+        if status == 507
+            || lower.contains("storagequotaexceeded")
+            || lower.contains("insufficientstorage")
+        {
+            return UploadAttemptError::QuotaFull(msg);
+        }
+        if status == 413
+            || lower.contains("payload too large")
+            || lower.contains("maximum allowed size")
+        {
+            return UploadAttemptError::FileTooLarge(msg);
+        }
+        let is_rate_limit = status == 429
+            || lower.contains("userratelimitexceeded")
+            || lower.contains("ratelimitexceeded")
+            || lower.contains("backenderror")
+            || lower.contains("quotaexceeded");
+        if is_rate_limit || status >= 500 || status == 408 {
+            return UploadAttemptError::Transient(msg);
+        }
+        if status == 400
             || status == 401
             || status == 403
             || status == 404
-            || status == 413
-            || status == 507
-            || lower.contains("storagequotaexceeded")
-            || lower.contains("quotaexceeded")
-            || lower.contains("quota_exceeded")
             || lower.contains("invalid_grant")
-            || lower.contains("payload too large")
-            || lower.contains("maximum allowed size");
-        if is_permanent {
-            UploadAttemptError::Permanent(msg)
-        } else {
-            UploadAttemptError::Transient(msg)
+        {
+            return UploadAttemptError::Permanent(msg);
         }
+        UploadAttemptError::Transient(msg)
     }
 
+    fn parse_gdrive_range_end(range_header: &str) -> Option<u64> {
+        // e.g. "bytes=0-8388607"
+        let (_, span) = range_header.split_once('=')?;
+        let (_, end_str) = span.split_once('-')?;
+        end_str.trim().parse::<u64>().ok()
+    }
+
+    fn query_gdrive_upload_offset(
+        &self,
+        upload_url: &str,
+        total_size: u64,
+    ) -> Result<Result<String, u64>, UploadAttemptError> {
+        let resp = self
+            .http
+            .put(upload_url)
+            .header("Content-Length", "0")
+            .header("Content-Range", format!("bytes */{total_size}"))
+            .send()
+            .map_err(|e| UploadAttemptError::Transient(format!("Resume check error: {e}")))?;
+        let status = resp.status().as_u16();
+        let range_hdr = resp
+            .headers()
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let text = resp.text().unwrap_or_default();
+
+        if status == 200 || status == 201 {
+            let v: Value = serde_json::from_str(&text).map_err(|_| {
+                UploadAttemptError::Transient("Unexpected response from Google Drive.".into())
+            })?;
+            let id = v.get("id").and_then(|x| x.as_str()).ok_or_else(|| {
+                UploadAttemptError::Transient("Google Drive did not return a file ID.".into())
+            })?;
+            return Ok(Ok(id.to_string()));
+        }
+        if status == 308 {
+            let next_offset = range_hdr
+                .as_deref()
+                .and_then(Self::parse_gdrive_range_end)
+                .map(|end| end + 1)
+                .unwrap_or(0);
+            return Ok(Err(next_offset));
+        }
+        if status == 404 || status == 410 {
+            return Err(UploadAttemptError::Transient(
+                "Upload session expired; restarting file upload.".into(),
+            ));
+        }
+        Err(Self::classify_http_error(
+            status,
+            format!("Google Drive resume check failed (HTTP {status}): {text}"),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn gdrive_upload_file_attempt(
         &self,
         token: &str,
@@ -1330,6 +1503,11 @@ impl SupabaseBackend {
         local_path: &Path,
         file_name: &str,
         folder_path: &str,
+        file_size: u64,
+        target_label: &str,
+        progress: &ProgressTracker,
+        file_idx: usize,
+        total_files: usize,
     ) -> Result<String, UploadAttemptError> {
         let content_type = guess_content_type(file_name);
 
@@ -1343,7 +1521,8 @@ impl SupabaseBackend {
                 "account_id": account_id,
                 "file_name": file_name,
                 "folder_path": folder_path,
-                "content_type": content_type
+                "content_type": content_type,
+                "file_size": file_size
             }))
             .send()
             .map_err(|e| UploadAttemptError::Transient(format!("Connection error: {e}")))?;
@@ -1364,37 +1543,200 @@ impl SupabaseBackend {
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
                 UploadAttemptError::Transient("Missing upload_url from gdrive-proxy.".into())
+            })?
+            .to_string();
+
+        // Empty (0-byte) file: single empty PUT
+        if file_size == 0 {
+            let put_resp = self
+                .upload_http
+                .put(&upload_url)
+                .header("Content-Type", content_type)
+                .header("Content-Length", "0")
+                .send()
+                .map_err(|e| UploadAttemptError::Transient(format!("Upload connection error: {e}")))?;
+            let put_status = put_resp.status().as_u16();
+            let put_text = put_resp.text().unwrap_or_default();
+            if put_status >= 400 {
+                return Err(Self::classify_http_error(
+                    put_status,
+                    format!("Google Drive upload failed (HTTP {put_status}): {put_text}"),
+                ));
+            }
+            let put_json: Value = serde_json::from_str(&put_text).map_err(|_| {
+                UploadAttemptError::Transient("Unexpected response from Google Drive.".into())
             })?;
-
-        let bytes = fs::read(local_path)
-            .map_err(|e| UploadAttemptError::Permanent(format!("Failed to read '{}': {e}", file_name)))?;
-        let put_resp = self
-            .http
-            .put(upload_url)
-            .header("Content-Type", content_type)
-            .body(bytes)
-            .send()
-            .map_err(|e| UploadAttemptError::Transient(format!("Upload connection error: {e}")))?;
-
-        let put_status = put_resp.status().as_u16();
-        let put_text = put_resp.text().unwrap_or_default();
-        if put_status >= 400 {
-            return Err(Self::classify_http_error(
-                put_status,
-                format!("Google Drive upload failed (HTTP {put_status}): {put_text}"),
-            ));
-        }
-
-        let put_json: Value = serde_json::from_str(&put_text)
-            .map_err(|_| UploadAttemptError::Transient("Unexpected response from Google Drive.".into()))?;
-        let file_id = put_json
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+            let file_id = put_json.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
                 UploadAttemptError::Transient("Google Drive did not return a file ID.".into())
             })?;
+            return Ok(format!("gdrive:{account_id}:{file_id}"));
+        }
 
-        Ok(format!("gdrive:{account_id}:{file_id}"))
+        // Non-empty file: stream in 8 MB resumable chunks (low RAM, resumable per chunk)
+        let mut file = File::open(local_path).map_err(|e| {
+            UploadAttemptError::FileTooLarge(format!("Failed to open '{}': {e}", file_name))
+        })?;
+        let buf_len = (file_size as usize).min(GDRIVE_CHUNK_BYTES);
+        let mut buf = vec![0u8; buf_len];
+        let mut offset: u64 = 0;
+        let total_mb = file_size as f64 / (1024.0 * 1024.0);
+
+        while offset < file_size {
+            if file_size > GDRIVE_CHUNK_BYTES as u64 {
+                let sent_mb = offset as f64 / (1024.0 * 1024.0);
+                progress.step(
+                    file_idx,
+                    total_files,
+                    format!("{file_name} ({sent_mb:.1} / {total_mb:.1} MB) -> {target_label}"),
+                );
+            }
+
+            let remaining = (file_size - offset) as usize;
+            let want = remaining.min(GDRIVE_CHUNK_BYTES);
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                UploadAttemptError::FileTooLarge(format!("Seek failed on '{}': {e}", file_name))
+            })?;
+
+            let mut filled = 0usize;
+            while filled < want {
+                let n = file.read(&mut buf[filled..want]).map_err(|e| {
+                    UploadAttemptError::FileTooLarge(format!("Read error on '{}': {e}", file_name))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                return Err(UploadAttemptError::Transient(format!(
+                    "Unexpected EOF while reading '{}'.",
+                    file_name
+                )));
+            }
+
+            let chunk_end = offset + filled as u64 - 1;
+            let content_range = format!("bytes {offset}-{chunk_end}/{file_size}");
+
+            let mut chunk_attempt = 0usize;
+            loop {
+                chunk_attempt += 1;
+                let put_res = self
+                    .upload_http
+                    .put(&upload_url)
+                    .header("Content-Type", content_type)
+                    .header("Content-Length", filled.to_string())
+                    .header("Content-Range", &content_range)
+                    .body(buf[..filled].to_vec())
+                    .send();
+
+                match put_res {
+                    Ok(put_resp) => {
+                        let put_status = put_resp.status().as_u16();
+                        let range_hdr = put_resp
+                            .headers()
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let put_text = put_resp.text().unwrap_or_default();
+
+                        if put_status == 200 || put_status == 201 {
+                            let put_json: Value =
+                                serde_json::from_str(&put_text).map_err(|_| {
+                                    UploadAttemptError::Transient(
+                                        "Unexpected response from Google Drive.".into(),
+                                    )
+                                })?;
+                            let file_id =
+                                put_json.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                                    UploadAttemptError::Transient(
+                                        "Google Drive did not return a file ID.".into(),
+                                    )
+                                })?;
+                            return Ok(format!("gdrive:{account_id}:{file_id}"));
+                        }
+                        if put_status == 308 {
+                            offset = range_hdr
+                                .as_deref()
+                                .and_then(Self::parse_gdrive_range_end)
+                                .map(|end| end + 1)
+                                .unwrap_or(chunk_end + 1);
+                            break;
+                        }
+                        if put_status == 404 || put_status == 410 {
+                            return Err(UploadAttemptError::Transient(
+                                "Google Drive upload session expired.".into(),
+                            ));
+                        }
+
+                        let classified = Self::classify_http_error(
+                            put_status,
+                            format!("Google Drive upload failed (HTTP {put_status}): {put_text}"),
+                        );
+                        match classified {
+                            UploadAttemptError::Transient(_msg)
+                                if chunk_attempt <= CHUNK_MAX_RETRIES =>
+                            {
+                                let wait_s = 1u64 << (chunk_attempt - 1);
+                                progress.step(
+                                    file_idx,
+                                    total_files,
+                                    format!(
+                                        "Retrying chunk for '{file_name}' ({chunk_attempt}/{CHUNK_MAX_RETRIES}) in {wait_s}s..."
+                                    ),
+                                );
+                                std::thread::sleep(Duration::from_secs(wait_s));
+                                if let Ok(status_res) =
+                                    self.query_gdrive_upload_offset(&upload_url, file_size)
+                                {
+                                    match status_res {
+                                        Ok(id) => return Ok(format!("gdrive:{account_id}:{id}")),
+                                        Err(new_off) if new_off > offset => {
+                                            offset = new_off;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            other => return Err(other),
+                        }
+                    }
+                    Err(e) => {
+                        if chunk_attempt <= CHUNK_MAX_RETRIES {
+                            let wait_s = 1u64 << (chunk_attempt - 1);
+                            progress.step(
+                                file_idx,
+                                total_files,
+                                format!(
+                                    "Network hiccup on '{file_name}' (chunk retry {chunk_attempt}/{CHUNK_MAX_RETRIES} in {wait_s}s)..."
+                                ),
+                            );
+                            std::thread::sleep(Duration::from_secs(wait_s));
+                            if let Ok(status_res) =
+                                self.query_gdrive_upload_offset(&upload_url, file_size)
+                            {
+                                match status_res {
+                                    Ok(id) => return Ok(format!("gdrive:{account_id}:{id}")),
+                                    Err(new_off) if new_off > offset => {
+                                        offset = new_off;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            return Err(UploadAttemptError::Transient(format!(
+                                "Upload connection error: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(UploadAttemptError::Transient(
+            "Google Drive upload ended without returning a file ID.".into(),
+        ))
     }
 
     fn supabase_upload_file_attempt(
@@ -1403,11 +1745,13 @@ impl SupabaseBackend {
         storage_key: &str,
         local_path: &Path,
         file_name: &str,
+        file_size: u64,
     ) -> Result<(), UploadAttemptError> {
-        let bytes = fs::read(local_path)
-            .map_err(|e| UploadAttemptError::Permanent(format!("Failed to read '{}': {e}", file_name)))?;
+        let file = File::open(local_path).map_err(|e| {
+            UploadAttemptError::FileTooLarge(format!("Failed to read '{}': {e}", file_name))
+        })?;
         let resp = self
-            .http
+            .upload_http
             .post(format!(
                 "{}/storage/v1/object/{}/{}",
                 self.config.url, self.config.bucket, storage_key
@@ -1416,7 +1760,7 @@ impl SupabaseBackend {
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", guess_content_type(file_name))
             .header("x-upsert", "true")
-            .body(bytes)
+            .body(Body::sized(file, file_size))
             .send()
             .map_err(|e| UploadAttemptError::Transient(format!("Supabase connection error: {e}")))?;
         let status = resp.status().as_u16();
@@ -2384,6 +2728,7 @@ impl SupabaseBackend {
         &self,
         token: &str,
         source_folder: &Path,
+        progress: &ProgressTracker,
     ) -> Result<FolderUploadInspection, String> {
         if !source_folder.exists() || !source_folder.is_dir() {
             return Err("Selected source is not a valid folder.".into());
@@ -2393,12 +2738,29 @@ impl SupabaseBackend {
             .map(|n| n.to_string_lossy().to_string())
             .ok_or_else(|| "Cannot determine folder name.".to_string())?;
 
-        let src_snap = snapshot_folder(source_folder)?;
+        // Fast metadata-only walk (does NOT hash 1.8 GB before checking if folder exists!)
+        let mut local_entries: BTreeMap<String, (String, u64, PathBuf)> = BTreeMap::new();
+        for entry in WalkDir::new(source_folder)
+            .min_depth(1)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(source_folder)
+                    .map_err(|e| format!("Path error: {e}"))?;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                local_entries.insert(rel_str.to_lowercase(), (rel_str, sz, entry.path().to_path_buf()));
+            }
+        }
+
         let existing_opt = self.find_folder_by_name(token, &folder_name)?;
 
         let existing = match existing_opt {
             None => {
-                let new_files = src_snap
+                let new_files = local_entries
                     .values()
                     .map(|(rel, sz, _)| DiffFileEntry {
                         relative_path: rel.clone(),
@@ -2414,7 +2776,7 @@ impl SupabaseBackend {
                     folder_name,
                     existing_folder_name: None,
                     message: "Folder does not exist yet and is ready to upload to Supabase.".into(),
-                    total_source_files: src_snap.len(),
+                    total_source_files: local_entries.len(),
                     new_files,
                     modified_files: Vec::new(),
                     existing_only_files: Vec::new(),
@@ -2438,7 +2800,19 @@ impl SupabaseBackend {
         let mut identical_files = Vec::new();
         let mut existing_only_files = Vec::new();
 
-        for (key, (rel, sz, hash)) in &src_snap {
+        // Only hash files whose path AND byte size match an existing remote file
+        let need_hash_count = local_entries
+            .iter()
+            .filter(|(k, (_, sz, _))| {
+                dst_snap
+                    .get(*k)
+                    .map(|(_, ex_sz, ex_hash)| ex_sz == sz && !ex_hash.is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
+        let mut hashed_idx = 0usize;
+
+        for (key, (rel, sz, full_path)) in &local_entries {
             match dst_snap.get(key) {
                 None => new_files.push(DiffFileEntry {
                     relative_path: rel.clone(),
@@ -2447,27 +2821,50 @@ impl SupabaseBackend {
                     existing_size_bytes: None,
                     existing_size_human: None,
                 }),
-                Some((_, ex_sz, ex_hash)) if ex_hash == hash => {
-                    identical_files.push(DiffFileEntry {
-                        relative_path: rel.clone(),
-                        size_bytes: *sz,
-                        size_human: format_size(*sz),
-                        existing_size_bytes: Some(*ex_sz),
-                        existing_size_human: Some(format_size(*ex_sz)),
-                    })
-                }
-                Some((_, ex_sz, _)) => modified_files.push(DiffFileEntry {
+                Some((_, ex_sz, _)) if ex_sz != sz => modified_files.push(DiffFileEntry {
                     relative_path: rel.clone(),
                     size_bytes: *sz,
                     size_human: format_size(*sz),
                     existing_size_bytes: Some(*ex_sz),
                     existing_size_human: Some(format_size(*ex_sz)),
                 }),
+                Some((_, ex_sz, ex_hash)) if ex_hash.is_empty() => {
+                    // Remote has no checksum (e.g. synced from Google Drive) and size matches
+                    identical_files.push(DiffFileEntry {
+                        relative_path: rel.clone(),
+                        size_bytes: *sz,
+                        size_human: format_size(*sz),
+                        existing_size_bytes: Some(*ex_sz),
+                        existing_size_human: Some(format_size(*ex_sz)),
+                    });
+                }
+                Some((_, ex_sz, ex_hash)) => {
+                    hashed_idx += 1;
+                    progress.step(hashed_idx, need_hash_count.max(1), format!("Comparing {rel}"));
+                    let (_, hash) = hash_file(full_path)?;
+                    if &hash == ex_hash {
+                        identical_files.push(DiffFileEntry {
+                            relative_path: rel.clone(),
+                            size_bytes: *sz,
+                            size_human: format_size(*sz),
+                            existing_size_bytes: Some(*ex_sz),
+                            existing_size_human: Some(format_size(*ex_sz)),
+                        });
+                    } else {
+                        modified_files.push(DiffFileEntry {
+                            relative_path: rel.clone(),
+                            size_bytes: *sz,
+                            size_human: format_size(*sz),
+                            existing_size_bytes: Some(*ex_sz),
+                            existing_size_human: Some(format_size(*ex_sz)),
+                        });
+                    }
+                }
             }
         }
 
         for (key, (rel, sz, _)) in &dst_snap {
-            if !src_snap.contains_key(key) {
+            if !local_entries.contains_key(key) {
                 existing_only_files.push(DiffFileEntry {
                     relative_path: rel.clone(),
                     size_bytes: *sz,
@@ -2479,7 +2876,7 @@ impl SupabaseBackend {
         }
 
         if new_files.is_empty() && modified_files.is_empty() && existing_only_files.is_empty() {
-            let plural = if src_snap.len() == 1 { "file" } else { "files" };
+            let plural = if local_entries.len() == 1 { "file" } else { "files" };
             return Ok(FolderUploadInspection {
                 status: "exact_duplicate".into(),
                 source_path: source_folder.to_string_lossy().to_string(),
@@ -2489,9 +2886,9 @@ impl SupabaseBackend {
                     "Folder '{}' with these exact {} ({}) already exists in Supabase.",
                     existing.name,
                     plural,
-                    src_snap.len()
+                    local_entries.len()
                 ),
-                total_source_files: src_snap.len(),
+                total_source_files: local_entries.len(),
                 new_files,
                 modified_files,
                 existing_only_files,
@@ -2508,7 +2905,7 @@ impl SupabaseBackend {
                 "Folder '{}' already exists in Supabase, but its files are different. Choose whether to replace the existing folder or add the new files into it.",
                 existing.name
             ),
-            total_source_files: src_snap.len(),
+            total_source_files: local_entries.len(),
             new_files,
             modified_files,
             existing_only_files,
@@ -2597,24 +2994,55 @@ impl SupabaseBackend {
                     );
                 }
 
+                let live_tok = self.fresh_token(token);
                 let attempt_res: Result<String, UploadAttemptError> = match &target {
                     PoolTarget::GDrive { account_id, .. } => self.gdrive_upload_file_attempt(
-                        token,
+                        &live_tok,
                         account_id,
                         local_file,
                         &file_name,
                         &gdrive_folder_path,
+                        size_bytes,
+                        &target_label,
+                        progress,
+                        file_idx,
+                        total_files,
                     ),
                     PoolTarget::Supabase => {
                         let key = make_storage_key(folder_id, &file_id, &ext);
-                        self.supabase_upload_file_attempt(token, &key, local_file, &file_name)
-                            .map(|()| key)
+                        self.supabase_upload_file_attempt(
+                            &live_tok,
+                            &key,
+                            local_file,
+                            &file_name,
+                            size_bytes,
+                        )
+                        .map(|()| key)
                     }
                 };
 
                 match attempt_res {
                     Ok(storage_key) => {
                         uploaded_key = Some((storage_key, target.clone()));
+                        break;
+                    }
+                    Err(UploadAttemptError::QuotaFull(e)) => {
+                        last_err = format!("{target_label}: {e}");
+                        pool.mark_unavailable(&target);
+                        progress.step(
+                            file_idx,
+                            total_files,
+                            format!("{} is full, trying next storage...", target_label),
+                        );
+                        break;
+                    }
+                    Err(UploadAttemptError::FileTooLarge(e)) => {
+                        last_err = format!("{target_label}: {e}");
+                        progress.step(
+                            file_idx,
+                            total_files,
+                            format!("{} rejected '{}', trying next storage...", target_label, file_name),
+                        );
                         break;
                     }
                     Err(UploadAttemptError::Permanent(e)) => {
@@ -2630,7 +3058,7 @@ impl SupabaseBackend {
                     Err(UploadAttemptError::Transient(e)) => {
                         last_err = format!("{target_label}: {e}");
                         if attempt <= UPLOAD_MAX_RETRIES {
-                            let delay_secs = 1u64 << (attempt - 1); // 1s, 2s, 4s, 8s, 16s
+                            let delay_secs = (1u64 << (attempt - 1)).min(30); // 1s, 2s, 4s, 8s, 16s
                             progress.step(
                                 file_idx,
                                 total_files,
@@ -2667,8 +3095,9 @@ impl SupabaseBackend {
             )
         })?;
 
+        let live_tok = self.fresh_token(token);
         let ins = self.rest_post_unit(
-            token,
+            &live_tok,
             "files",
             &json!({
                 "id": file_id,
@@ -2690,13 +3119,13 @@ impl SupabaseBackend {
             None,
         );
         if let Err(e) = ins {
-            self.storage_delete_keys(token, &[storage_key]);
+            self.storage_delete_keys(&live_tok, &[storage_key]);
             return Err(e);
         }
 
         pool.record_success(&chosen_target, size_bytes);
         self.log_activity(
-            token,
+            &live_tok,
             "file",
             &file_id,
             action_label,
@@ -2785,6 +3214,7 @@ impl SupabaseBackend {
                 let mut copied_paths = Vec::new();
                 let mut failed_files = Vec::new();
 
+                let mut set_storage_account = false;
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
                     match self.upload_file_with_pipeline(
                         token,
@@ -2799,7 +3229,23 @@ impl SupabaseBackend {
                         idx,
                         total,
                     ) {
-                        Ok((full_rel, _)) => {
+                        Ok((full_rel, chosen_target)) => {
+                            if !set_storage_account {
+                                set_storage_account = true;
+                                let sa_id = match &chosen_target {
+                                    PoolTarget::GDrive { account_id, .. } => {
+                                        format!("gdrive:{account_id}")
+                                    }
+                                    PoolTarget::Supabase => "supabase".to_string(),
+                                };
+                                let live_tok = self.fresh_token(token);
+                                let _ = self.rest_patch(
+                                    &live_tok,
+                                    "folders",
+                                    &[("id", format!("eq.{}", folder.id))],
+                                    &json!({ "storage_account_id": sa_id }),
+                                );
+                            }
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
                         }
@@ -2811,8 +3257,9 @@ impl SupabaseBackend {
                 }
 
                 let copied = copied_paths.len();
+                let live_tok = self.fresh_token(token);
                 self.log_activity(
-                    token,
+                    &live_tok,
                     "folder",
                     &folder.id,
                     "Uploaded folder",
@@ -2821,23 +3268,40 @@ impl SupabaseBackend {
                 );
 
                 if copied == 0 && !failed_files.is_empty() {
+                    let preview = if failed_files.len() > 5 {
+                        format!(
+                            "{}; ... and {} more",
+                            failed_files[..5].join("; "),
+                            failed_files.len() - 5
+                        )
+                    } else {
+                        failed_files.join("; ")
+                    };
                     return Err(format!(
                         "Could not upload files in '{}': {}",
-                        folder.name,
-                        failed_files.join("; ")
+                        folder.name, preview
                     ));
                 }
 
                 let message = if failed_files.is_empty() {
                     format!("Uploaded folder '{}' ({} file(s)).", folder.name, copied)
                 } else {
+                    let preview = if failed_files.len() > 5 {
+                        format!(
+                            "{}; ... and {} more",
+                            failed_files[..5].join("; "),
+                            failed_files.len() - 5
+                        )
+                    } else {
+                        failed_files.join("; ")
+                    };
                     format!(
                         "Uploaded {}/{} file(s) in '{}'. {} failed (try Add New Files later): {}",
                         copied,
                         total,
                         folder.name,
                         failed_files.len(),
-                        failed_files.join("; ")
+                        preview
                     )
                 };
 
@@ -3607,5 +4071,53 @@ mod tests {
         // Oversized 60 MB file rejected by Supabase Free 50 MB cap
         let t_big = pool.ordered_targets(60 * mb);
         assert!(t_big.is_empty());
+    }
+
+    #[test]
+    fn classify_http_error_distinguishes_rate_limits_quota_and_file_size() {
+        // Google Drive 403 rate limits MUST retry (Transient), never disable the whole Drive!
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(
+                403,
+                "userRateLimitExceeded: User rate limit exceeded".into()
+            ),
+            UploadAttemptError::Transient(_)
+        ));
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(429, "Too Many Requests".into()),
+            UploadAttemptError::Transient(_)
+        ));
+        // Generic per-minute quotaExceeded is Transient, while storageQuotaExceeded is QuotaFull
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(403, "quotaExceeded".into()),
+            UploadAttemptError::Transient(_)
+        ));
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(507, "storageQuotaExceeded".into()),
+            UploadAttemptError::QuotaFull(_)
+        ));
+        // Single oversized file must not disable Supabase for smaller files
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(413, "Payload too large".into()),
+            UploadAttemptError::FileTooLarge(_)
+        ));
+        // True auth failure is Permanent
+        assert!(matches!(
+            SupabaseBackend::classify_http_error(401, "Unauthorized".into()),
+            UploadAttemptError::Permanent(_)
+        ));
+    }
+
+    #[test]
+    fn parse_gdrive_range_end_reads_last_byte() {
+        assert_eq!(
+            SupabaseBackend::parse_gdrive_range_end("bytes=0-8388607"),
+            Some(8388607)
+        );
+        assert_eq!(
+            SupabaseBackend::parse_gdrive_range_end("bytes=0-0"),
+            Some(0)
+        );
+        assert_eq!(SupabaseBackend::parse_gdrive_range_end("invalid"), None);
     }
 }

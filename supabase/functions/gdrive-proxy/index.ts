@@ -206,7 +206,48 @@ function findAccount(
   return accounts.find((a) => a.id === wanted) ?? null;
 }
 
-async function getGoogleAccessToken(account: DriveAccountConfig): Promise<string> {
+// In-memory isolate caches (persist across warm Edge Function invocations)
+const OAUTH_TOKEN_CACHE = new Map<string, { token: string; expiresAt: number }>();
+const FOLDER_ID_CACHE = new Map<string, string>();
+
+function tokenCacheKey(account: DriveAccountConfig): string {
+  const suffix = account.refresh_token.slice(-12);
+  return `${account.id}::${suffix}`;
+}
+
+function folderCacheKey(accountId: string, rootFolderId: string, normPath: string): string {
+  return `${accountId}::${rootFolderId}::${normPath}`;
+}
+
+function invalidateAccountFolderCache(accountId: string, topFolderName?: string) {
+  const prefix = `${accountId}::`;
+  const needle = topFolderName ? topFolderName.trim().toLowerCase() : "";
+  for (const key of Array.from(FOLDER_ID_CACHE.keys())) {
+    if (!key.startsWith(prefix)) continue;
+    if (!needle) {
+      FOLDER_ID_CACHE.delete(key);
+      continue;
+    }
+    const parts = key.split("::");
+    const pathPart = (parts[2] ?? "").toLowerCase();
+    if (pathPart === needle || pathPart.startsWith(needle + "/")) {
+      FOLDER_ID_CACHE.delete(key);
+    }
+  }
+}
+
+async function getGoogleAccessToken(
+  account: DriveAccountConfig,
+  forceRefresh = false,
+): Promise<string> {
+  const cKey = tokenCacheKey(account);
+  if (!forceRefresh) {
+    const cached = OAUTH_TOKEN_CACHE.get(cKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.token;
+    }
+  }
+
   const body = new URLSearchParams({
     client_id: account.client_id,
     client_secret: account.client_secret,
@@ -222,11 +263,43 @@ async function getGoogleAccessToken(account: DriveAccountConfig): Promise<string
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.access_token) {
+    OAUTH_TOKEN_CACHE.delete(cKey);
     throw new Error(
       `Google OAuth token refresh failed (${resp.status}): ${data.error_description || data.error || "invalid refresh token or client credentials"}`,
     );
   }
+  const expiresInSec = Number(data.expires_in || 3600);
+  // Keep a 5-minute safety buffer before token expiry
+  const ttlMs = Math.max(60, expiresInSec - 300) * 1000;
+  OAUTH_TOKEN_CACHE.set(cKey, {
+    token: data.access_token as string,
+    expiresAt: Date.now() + ttlMs,
+  });
   return data.access_token as string;
+}
+
+function classifyDriveApiError(status: number, errText: string): {
+  httpStatus: number;
+  quotaExceeded: boolean;
+  rateLimited: boolean;
+} {
+  const lower = errText.toLowerCase();
+  const storageFull =
+    lower.includes("storagequotaexceeded") || lower.includes("insufficientstorage");
+  const rateLimited =
+    !storageFull &&
+    (status === 429 ||
+      lower.includes("userratelimitexceeded") ||
+      lower.includes("ratelimitexceeded") ||
+      lower.includes("quotaexceeded") ||
+      lower.includes("backenderror"));
+  if (storageFull) {
+    return { httpStatus: 507, quotaExceeded: true, rateLimited: false };
+  }
+  if (rateLimited) {
+    return { httpStatus: 429, quotaExceeded: false, rateLimited: true };
+  }
+  return { httpStatus: status, quotaExceeded: false, rateLimited: false };
 }
 
 function escapeDriveQuery(value: string): string {
@@ -369,8 +442,10 @@ async function createChildFolder(
 
 async function ensureFolderPath(
   accessToken: string,
+  accountId: string,
   rootFolderId: string,
   folderPath: string,
+  bypassCache = false,
 ): Promise<string> {
   const segments = folderPath
     .replace(/\\/g, "/")
@@ -378,14 +453,34 @@ async function ensureFolderPath(
     .map((s) => s.trim())
     .filter(Boolean);
 
+  if (!segments.length) return rootFolderId;
+
+  const fullNorm = segments.join("/").toLowerCase();
+  const fullKey = folderCacheKey(accountId, rootFolderId, fullNorm);
+  if (!bypassCache) {
+    const cachedFull = FOLDER_ID_CACHE.get(fullKey);
+    if (cachedFull) return cachedFull;
+  }
+
   let currentParent = rootFolderId;
+  const built: string[] = [];
   for (const seg of segments) {
+    built.push(seg.toLowerCase());
+    const segKey = folderCacheKey(accountId, rootFolderId, built.join("/"));
+    if (!bypassCache) {
+      const cachedSeg = FOLDER_ID_CACHE.get(segKey);
+      if (cachedSeg) {
+        currentParent = cachedSeg;
+        continue;
+      }
+    }
     const existing = await findChildFolder(accessToken, currentParent, seg);
     if (existing) {
       currentParent = existing;
     } else {
       currentParent = await createChildFolder(accessToken, currentParent, seg);
     }
+    FOLDER_ID_CACHE.set(segKey, currentParent);
   }
   return currentParent;
 }
@@ -1120,7 +1215,7 @@ Deno.serve(async (req: Request) => {
         return jsonResp(400, { error: "Missing 'folder_path'." });
       }
       const accessToken = await getGoogleAccessToken(target);
-      const folderId = await ensureFolderPath(accessToken, target.root_folder_id, folderPath);
+      const folderId = await ensureFolderPath(accessToken, target.id, target.root_folder_id, folderPath);
       return jsonResp(200, { folder_id: folderId, account_id: target.id });
     }
 
@@ -1132,37 +1227,67 @@ Deno.serve(async (req: Request) => {
       const fileName = String(payload.file_name || "file");
       const folderPath = String(payload.folder_path || "").trim();
       const contentType = String(payload.content_type || "application/octet-stream");
-      const accessToken = await getGoogleAccessToken(target);
+      const rawFileSize = Number(payload.file_size);
+      const hasFileSize = Number.isFinite(rawFileSize) && rawFileSize >= 0;
 
-      const targetParentId = folderPath
-        ? await ensureFolderPath(accessToken, target.root_folder_id, folderPath)
-        : target.root_folder_id;
+      const initResumable = async (forceRefreshToken: boolean, bypassFolderCache: boolean) => {
+        const accessToken = await getGoogleAccessToken(target, forceRefreshToken);
+        const targetParentId = folderPath
+          ? await ensureFolderPath(
+              accessToken,
+              target.id,
+              target.root_folder_id,
+              folderPath,
+              bypassFolderCache,
+            )
+          : target.root_folder_id;
 
-      const metadata: Record<string, unknown> = { name: fileName };
-      if (targetParentId) {
-        metadata.parents = [targetParentId];
+        const metadata: Record<string, unknown> = { name: fileName };
+        if (targetParentId) {
+          metadata.parents = [targetParentId];
+        }
+
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Type": contentType,
+        };
+        if (hasFileSize) {
+          headers["X-Upload-Content-Length"] = String(Math.floor(rawFileSize));
+        }
+
+        const initResp = await fetch(
+          "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(metadata),
+          },
+        );
+        return { initResp, targetParentId };
+      };
+
+      let { initResp, targetParentId } = await initResumable(false, false);
+
+      // If cached access token expired early, force-refresh once
+      if (initResp.status === 401) {
+        OAUTH_TOKEN_CACHE.delete(tokenCacheKey(target));
+        ({ initResp, targetParentId } = await initResumable(true, false));
       }
 
-      const initResp = await fetch(
-        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Type": contentType,
-          },
-          body: JSON.stringify(metadata),
-        },
-      );
+      // If a cached parent folder ID was deleted/moved externally, re-resolve once
+      if (initResp.status === 404 && folderPath) {
+        invalidateAccountFolderCache(target.id, folderPath.split("/")[0]);
+        ({ initResp, targetParentId } = await initResumable(false, true));
+      }
 
       if (!initResp.ok) {
         const errText = await initResp.text();
-        const quotaExceeded =
-          errText.includes("storageQuotaExceeded") || errText.includes("quotaExceeded");
-        return jsonResp(quotaExceeded ? 507 : initResp.status, {
+        const classified = classifyDriveApiError(initResp.status, errText);
+        return jsonResp(classified.httpStatus, {
           error: `Google Drive upload init failed (${initResp.status}): ${errText}`,
-          quota_exceeded: quotaExceeded,
+          quota_exceeded: classified.quotaExceeded,
+          rate_limited: classified.rateLimited,
         });
       }
 
@@ -1170,7 +1295,11 @@ Deno.serve(async (req: Request) => {
       if (!uploadUrl) {
         return jsonResp(502, { error: "Google Drive did not return a resumable upload URL." });
       }
-      return jsonResp(200, { upload_url: uploadUrl, account_id: target.id });
+      return jsonResp(200, {
+        upload_url: uploadUrl,
+        account_id: target.id,
+        parent_id: targetParentId,
+      });
     }
 
     if (payload.action === "download") {
@@ -1279,6 +1408,7 @@ Deno.serve(async (req: Request) => {
             },
           );
           if (delResp.ok || delResp.status === 404) {
+            invalidateAccountFolderCache(target.id, folderName);
             deletedCount += 1;
           }
         } catch {
