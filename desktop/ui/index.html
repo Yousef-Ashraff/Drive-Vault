@@ -3036,11 +3036,8 @@
         return;
       }
       if (chk && chk.requires_password) {
-        const revealHtml = chk.can_reveal_password
-          ? `<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-               <button type="button" id="btn-unlock-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show Password</button>
-               <code id="unlock-revealed-pw" class="hidden" style="background:#f1f5f9;padding:4px 8px;border-radius:6px;user-select:text;font-weight:700"></code>
-             </div>`
+        const inlineEyeBtn = chk.can_reveal_password
+          ? `<button type="button" id="btn-unlock-eye" title="Show / Hide Password" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);border:none;background:transparent;cursor:pointer;font-size:15px;padding:4px;color:var(--text-muted)">👁</button>`
           : "";
         openModal({
           title: "Password Required",
@@ -3050,8 +3047,11 @@
             </div>
             <div class="form-group">
               <label for="unlock-pw-input">Enter Password</label>
-              <input id="unlock-pw-input" type="password" placeholder="Password..." />
-              ${revealHtml}
+              <div style="position:relative">
+                <input id="unlock-pw-input" type="password" placeholder="Password..." style="${chk.can_reveal_password ? "padding-right:38px" : ""}" />
+                ${inlineEyeBtn}
+              </div>
+              ${chk.can_reveal_password ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:5px">Forgot it? Click the <strong>👁</strong> icon inside the box to view &amp; fill the password.</div>` : ""}
             </div>
             <div id="unlock-pw-err" class="alert-box alert-danger hidden"></div>
           `,
@@ -3088,34 +3088,39 @@
           ],
         });
         setTimeout(() => {
-          const revBtn = $("btn-unlock-reveal-pw");
-          if (revBtn) {
-            revBtn.onclick = async () => {
-              revBtn.disabled = true;
-              try {
-                const res = await api("/api/access/reveal-password", {
-                  method: "POST",
-                  body: JSON.stringify({ path: relPath }),
-                });
-                const out = $("unlock-revealed-pw");
-                if (out) {
-                  out.textContent = res.password || "";
-                  out.classList.remove("hidden");
-                }
-                const inp = $("unlock-pw-input");
-                if (inp && !inp.value) inp.value = res.password || "";
-                revBtn.textContent = "Password Revealed";
-              } catch (err) {
-                const errEl = $("unlock-pw-err");
-                if (errEl) {
-                  errEl.textContent = err.message;
-                  errEl.classList.remove("hidden");
-                }
-                revBtn.disabled = false;
+          let unlockedRevealCache = null;
+          const eyeBtn = $("btn-unlock-eye");
+          const inp = $("unlock-pw-input");
+          if (eyeBtn && inp) {
+            eyeBtn.onclick = async () => {
+              if (inp.type === "text") {
+                inp.type = "password";
+                eyeBtn.textContent = "👁";
+                eyeBtn.title = "Show Password";
+                return;
               }
+              if (unlockedRevealCache === null && !inp.value) {
+                try {
+                  const res = await api("/api/access/reveal-password", {
+                    method: "POST",
+                    body: JSON.stringify({ path: relPath }),
+                  });
+                  unlockedRevealCache = res.password || "";
+                  inp.value = unlockedRevealCache;
+                } catch (err) {
+                  const errEl = $("unlock-pw-err");
+                  if (errEl) {
+                    errEl.textContent = err.message;
+                    errEl.classList.remove("hidden");
+                  }
+                  return;
+                }
+              }
+              inp.type = "text";
+              eyeBtn.textContent = "🙈";
+              eyeBtn.title = "Hide Password";
             };
           }
-          const inp = $("unlock-pw-input");
           if (inp) {
             inp.focus();
             inp.onkeydown = (e) => {
@@ -3154,9 +3159,15 @@
         ? `<div class="alert-box alert-danger" style="margin-bottom:12px">Locked by <strong>${esc(info.locked_by_user || "another Admin")}</strong>. Only the lock owner or the <strong>Super Admin</strong> can change these restrictions or password.</div>`
         : (info.locked_by_user ? `<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">Lock owner: <strong>${esc(info.locked_by_user)}</strong></div>` : "");
       const revealBlock = info.has_password && info.can_reveal_password
-        ? `<div style="margin:8px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-             <button type="button" id="btn-acl-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show Current Password</button>
-             <code id="acl-revealed-pw" class="hidden" style="background:#f1f5f9;padding:4px 8px;border-radius:6px;user-select:text;font-weight:700"></code>
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid #fde68a;background:#fffbeb;border-radius:10px;margin-bottom:10px">
+             <div style="min-width:0">
+               <div style="font-size:11px;font-weight:700;color:#92400e;text-transform:uppercase;letter-spacing:0.4px">Saved Password</div>
+               <code id="acl-revealed-pw" style="font-size:13.5px;font-weight:700;color:#1e293b;user-select:text">••••••••</code>
+             </div>
+             <div style="display:flex;gap:6px;flex-shrink:0">
+               <button type="button" id="btn-acl-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show</button>
+               <button type="button" id="btn-acl-copy-pw" class="btn btn-secondary hidden" style="padding:4px 10px;font-size:12px">Copy</button>
+             </div>
            </div>`
         : "";
       const allowedSet = new Set((info.allowed_users || []).map((u) => String(u).toLowerCase()));
@@ -3222,11 +3233,12 @@
             </p>
             <div style="max-height:170px;overflow:auto">${membersHtml}</div>
           </div>
+          ${(revealBlock || canManage) ? `<div style="font-weight:700;font-size:13px;margin:12px 0 6px">Password Protection</div>` : ""}
           ${revealBlock}
           ${canManage ? `
           <div class="form-group">
             <label for="acl-password-input">
-              Folder / File Password ${info.has_password ? '<span style="color:#b45309;font-size:12px">(currently protected)</span>' : '<span style="color:var(--text-muted);font-size:12px">(optional)</span>'}
+              ${info.has_password ? 'Change Password <span style="color:var(--text-muted);font-size:12px">(optional)</span>' : 'Set Password <span style="color:var(--text-muted);font-size:12px">(optional)</span>'}
             </label>
             <input id="acl-password-input" type="password" placeholder="${info.has_password ? "Leave blank to keep current password, or type a new one" : "Set a password to require before opening/downloading"}" />
           </div>
@@ -3242,27 +3254,45 @@
 
       setTimeout(() => {
         const revBtn = $("btn-acl-reveal-pw");
-        if (revBtn) {
+        const copyBtn = $("btn-acl-copy-pw");
+        const out = $("acl-revealed-pw");
+        let cachedPw = null;
+        if (revBtn && out) {
           revBtn.onclick = async () => {
-            revBtn.disabled = true;
-            try {
-              const res = await api("/api/access/reveal-password", {
-                method: "POST",
-                body: JSON.stringify({ path: relPath }),
-              });
-              const out = $("acl-revealed-pw");
-              if (out) {
-                out.textContent = res.password || "";
-                out.classList.remove("hidden");
-              }
-              revBtn.textContent = "Password Revealed";
-            } catch (err) {
-              const errEl = $("acl-err");
-              if (errEl) {
-                errEl.textContent = err.message;
-                errEl.classList.remove("hidden");
+            if (cachedPw !== null && out.textContent === cachedPw) {
+              out.textContent = "••••••••";
+              revBtn.textContent = "👁 Show";
+              return;
+            }
+            if (cachedPw === null) {
+              revBtn.disabled = true;
+              try {
+                const res = await api("/api/access/reveal-password", {
+                  method: "POST",
+                  body: JSON.stringify({ path: relPath }),
+                });
+                cachedPw = res.password || "";
+              } catch (err) {
+                const errEl = $("acl-err");
+                if (errEl) {
+                  errEl.textContent = err.message;
+                  errEl.classList.remove("hidden");
+                }
+                revBtn.disabled = false;
+                return;
               }
               revBtn.disabled = false;
+            }
+            out.textContent = cachedPw;
+            revBtn.textContent = "🙈 Hide";
+            if (copyBtn) {
+              copyBtn.classList.remove("hidden");
+              copyBtn.onclick = async () => {
+                try {
+                  await navigator.clipboard.writeText(cachedPw);
+                  showToast("Password copied to clipboard.", "info");
+                } catch {}
+              };
             }
           };
         }
@@ -4040,7 +4070,10 @@
   // ---------- Metadata & Download Drawer ----------
   async function openMetadata(relativePath) {
     try {
-      const meta = await api(`/api/metadata?path=${encodeURIComponent(relativePath)}`);
+      const [meta, accessRes] = await Promise.all([
+        api(`/api/metadata?path=${encodeURIComponent(relativePath)}`),
+        api(`/api/access/info?path=${encodeURIComponent(relativePath)}`).catch(() => ({ info: null })),
+      ]);
       state.selectedMetaPath = meta.relative_path;
       state.selectedItem = {
         path: meta.relative_path,
@@ -4048,14 +4081,14 @@
         type: meta.item_type,
         fileCount: meta.file_count || 0,
       };
-      renderMetadataDrawer(meta);
+      renderMetadataDrawer(meta, accessRes && accessRes.info ? accessRes.info : null);
       $("meta-drawer").classList.remove("hidden");
     } catch (err) {
       showToast(err.message, "error");
     }
   }
 
-  function renderMetadataDrawer(meta) {
+  function renderMetadataDrawer(meta, accessInfo = null) {
     const isFolder = meta.item_type === "folder";
     const ext = meta.extension || "file";
     const body = $("meta-body");
@@ -4140,6 +4173,18 @@
       </div>
 
       <div class="meta-section-title">Properties</div>
+      ${accessInfo && accessInfo.has_password && accessInfo.can_reveal_password ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid #fde68a;background:#fffbeb;border-radius:10px;margin-bottom:10px">
+          <div style="min-width:0">
+            <div style="font-size:11px;font-weight:700;color:#92400e;text-transform:uppercase;letter-spacing:0.4px">Access Password</div>
+            <code id="meta-revealed-pw" style="font-size:13.5px;font-weight:700;color:#1e293b;user-select:text">••••••••</code>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button type="button" id="btn-meta-reveal-pw" class="btn btn-secondary" style="padding:4px 10px;font-size:12px">👁 Show</button>
+            <button type="button" id="btn-meta-copy-pw" class="btn btn-secondary hidden" style="padding:4px 10px;font-size:12px">Copy</button>
+          </div>
+        </div>
+      ` : ""}
       <div class="meta-grid">
         <div class="meta-kv"><span class="meta-k">Type</span><span class="meta-v">${isFolder ? "Folder" : (meta.extension ? meta.extension.toUpperCase() + " File" : "File")}</span></div>
         <div class="meta-kv"><span class="meta-k">Stored In</span><span class="meta-v" dir="auto">${esc(meta.storage_location || "Local Storage")}</span></div>
@@ -4195,6 +4240,46 @@
     }
     $("meta-delete").onclick = () =>
       confirmDelete(meta.relative_path, meta.name, meta.item_type, meta.file_count);
+
+    const metaRevBtn = $("btn-meta-reveal-pw");
+    const metaCopyBtn = $("btn-meta-copy-pw");
+    const metaPwOut = $("meta-revealed-pw");
+    if (metaRevBtn && metaPwOut) {
+      let cachedMetaPw = null;
+      metaRevBtn.onclick = async () => {
+        if (cachedMetaPw !== null && metaPwOut.textContent === cachedMetaPw) {
+          metaPwOut.textContent = "••••••••";
+          metaRevBtn.textContent = "👁 Show";
+          return;
+        }
+        if (cachedMetaPw === null) {
+          metaRevBtn.disabled = true;
+          try {
+            const res = await api("/api/access/reveal-password", {
+              method: "POST",
+              body: JSON.stringify({ path: meta.relative_path }),
+            });
+            cachedMetaPw = res.password || "";
+          } catch (err) {
+            showToast(err.message, "error");
+            metaRevBtn.disabled = false;
+            return;
+          }
+          metaRevBtn.disabled = false;
+        }
+        metaPwOut.textContent = cachedMetaPw;
+        metaRevBtn.textContent = "🙈 Hide";
+        if (metaCopyBtn) {
+          metaCopyBtn.classList.remove("hidden");
+          metaCopyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(cachedMetaPw);
+              showToast("Password copied to clipboard.", "info");
+            } catch {}
+          };
+        }
+      };
+    }
   }
 
   function confirmDelete(relativePath, name, itemType, fileCount = 0) {
