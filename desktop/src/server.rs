@@ -14,12 +14,12 @@ use crate::metadata::MetadataStore;
 use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{suggest_items, HistoryManager};
 use crate::storage::{
-    apply_folder_upload, create_folder, delete_item, download_file_to, download_folder_as_zip,
-    download_folder_copy, enrich_files_with_audit, enrich_folders_with_audit,
-    enrich_metadata_with_audit, get_local_storage_usage, get_metadata, inspect_folder_upload,
-    list_folder_files, list_root_folders, upload_files_to_folder,
+    apply_folder_upload, create_folder, create_folder_at, delete_item, download_file_to,
+    download_folder_as_zip, download_folder_copy, enrich_files_with_audit,
+    enrich_folders_with_audit, enrich_metadata_with_audit, get_local_storage_usage, get_metadata,
+    inspect_folder_upload, list_folder_contents, list_root_folders, upload_files_to_folder,
 };
-use crate::supabase::SupabaseBackend;
+use crate::supabase::{SupabaseBackend, CANCELLED_ERR};
 use crate::undo::{UndoAction, UndoManager};
 use crate::win_shell;
 
@@ -63,6 +63,19 @@ struct ResetPasswordReq {
 #[derive(Deserialize)]
 struct CreateFolderReq {
     name: String,
+    #[serde(default)]
+    parent_path: String,
+}
+
+#[derive(Deserialize)]
+struct UploadFolderIntoParentReq {
+    parent_path: String,
+    source_path: String,
+}
+
+#[derive(Deserialize)]
+struct PickFolderIntoParentReq {
+    parent_path: String,
 }
 
 #[derive(Deserialize)]
@@ -483,6 +496,14 @@ fn handle_request(state: &AppState, mut req: Request) {
         return;
     }
 
+    // Cancel active operation (triggers rollback in worker thread)
+    if method == Method::Post && path == "/api/progress/cancel" {
+        logger::log("CANCEL", "User clicked Cancel on progress bar");
+        state.progress.request_cancel();
+        let _ = req.respond(json_response(200, &json!({ "ok": true })));
+        return;
+    }
+
     // Public auth endpoints
     if method == Method::Post && path == "/api/auth/signup" {
         let resp = match read_json_body::<SignUpReq>(&mut req) {
@@ -650,9 +671,11 @@ fn handle_request(state: &AppState, mut req: Request) {
 
         (Method::Post, "/api/folders") => match read_json_body::<CreateFolderReq>(&mut req) {
             Ok(body) => {
+                let parent = body.parent_path.trim().replace('\\', "/");
+                let parent = parent.trim_matches('/').to_string();
                 let res = match state.supabase {
-                    Some(ref sb) => sb.create_folder(&tok, &body.name, &user.username),
-                    None => create_folder(&state.data_dir, &body.name).map(|mut folder| {
+                    Some(ref sb) => sb.create_folder_at(&tok, &parent, &body.name, &user.username),
+                    None => create_folder_at(&state.data_dir, &parent, &body.name).map(|mut folder| {
                         state
                             .metadata
                             .record_folder_created(&folder.relative_path, &user.username);
@@ -664,12 +687,14 @@ fn handle_request(state: &AppState, mut req: Request) {
                 };
                 match res {
                     Ok(folder) => {
-                        state.undo.push_undo(
-                            &user.id,
-                            UndoAction::CreatedFolder {
-                                name: folder.name.clone(),
-                            },
-                        );
+                        if parent.is_empty() {
+                            state.undo.push_undo(
+                                &user.id,
+                                UndoAction::CreatedFolder {
+                                    name: folder.name.clone(),
+                                },
+                            );
+                        }
                         json_response(201, &json!({ "folder": folder }))
                     }
                     Err(e) => err_response(400, e),
@@ -681,14 +706,22 @@ fn handle_request(state: &AppState, mut req: Request) {
         (Method::Get, "/api/folder-files") => {
             let folder_rel = params.get("path").cloned().unwrap_or_default();
             let res = match state.supabase {
-                Some(ref sb) => sb.list_folder_files(&tok, &folder_rel),
-                None => list_folder_files(&state.data_dir, &folder_rel).map(|mut files| {
-                    enrich_files_with_audit(&mut files, &state.metadata);
-                    files
+                Some(ref sb) => sb.list_folder_contents(&tok, &folder_rel),
+                None => list_folder_contents(&state.data_dir, &folder_rel).map(|mut contents| {
+                    enrich_folders_with_audit(&mut contents.subfolders, &state.metadata);
+                    enrich_files_with_audit(&mut contents.files, &state.metadata);
+                    contents
                 }),
             };
             match res {
-                Ok(files) => json_response(200, &json!({ "folder": folder_rel, "files": files })),
+                Ok(contents) => json_response(
+                    200,
+                    &json!({
+                        "folder": contents.folder,
+                        "subfolders": contents.subfolders,
+                        "files": contents.files
+                    }),
+                ),
                 Err(e) => err_response(404, e),
             }
         }
@@ -789,6 +822,13 @@ fn handle_request(state: &AppState, mut req: Request) {
             let picked = win_shell::pick_folder_any("Select Folder to Upload", &state.progress);
             let elapsed_ms = t0.elapsed().as_millis();
             match picked {
+                Err(e) if e == CANCELLED_ERR => {
+                    logger::log("CANCEL", "pick-and-inspect cancelled during device staging");
+                    json_response(
+                        200,
+                        &json!({ "cancelled": true, "message": "Operation cancelled and temporary files removed." }),
+                    )
+                }
                 Err(e) => {
                     logger::log("UPLOAD", &format!("pick-and-inspect: picker ERROR {e}"));
                     err_response(400, e)
@@ -840,6 +880,13 @@ fn handle_request(state: &AppState, mut req: Request) {
                             json_response(
                                 200,
                                 &json!({ "cancelled": false, "inspection": inspection }),
+                            )
+                        }
+                        Err(e) if e == CANCELLED_ERR => {
+                            win_shell::cleanup_if_mtp_temp(&folder_path);
+                            json_response(
+                                200,
+                                &json!({ "cancelled": true, "message": "Folder check cancelled." }),
                             )
                         }
                         Err(e) => {
@@ -975,10 +1022,132 @@ fn handle_request(state: &AppState, mut req: Request) {
                             }
                             json_response(200, &result)
                         }
+                        Err(e) if e == CANCELLED_ERR => {
+                            logger::log("CANCEL", "folder/apply cancelled and rolled back");
+                            json_response(
+                                200,
+                                &json!({ "cancelled": true, "message": "Upload cancelled — all uploaded items were removed." }),
+                            )
+                        }
                         Err(e) => {
                             logger::log("UPLOAD", &format!("folder/apply: ERROR {e}"));
                             err_response(400, e)
                         }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/upload/folder/pick-into-parent") => {
+            match read_json_body::<PickFolderIntoParentReq>(&mut req) {
+                Ok(body) => {
+                    let parent = body.parent_path.trim().replace('\\', "/");
+                    let parent = parent.trim_matches('/').to_string();
+                    match win_shell::pick_folder_any("Select Subfolder to Upload", &state.progress) {
+                        Err(e) if e == CANCELLED_ERR => json_response(
+                            200,
+                            &json!({ "cancelled": true, "message": "Operation cancelled." }),
+                        ),
+                        Err(e) => err_response(400, e),
+                        Ok(None) => json_response(200, &json!({ "cancelled": true })),
+                        Ok(Some(picked_folder)) => {
+                            let src = picked_folder.path().to_path_buf();
+                            let res = match state.supabase {
+                                Some(ref sb) => sb.upload_folder_into_parent(
+                                    &tok,
+                                    &parent,
+                                    &src,
+                                    &user.username,
+                                    &state.progress,
+                                ),
+                                None => {
+                                    let sub_name = src
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "folder".into());
+                                    let _pg = ProgressGuard::start(
+                                        &state.progress,
+                                        "upload",
+                                        format!("Uploading folder '{}' into '{}'...", sub_name, parent),
+                                        0,
+                                    );
+                                    let dst_parent = crate::storage::resolve_safe_path(&state.data_dir, &parent)
+                                        .unwrap_or_else(|_| state.data_dir.join(&parent));
+                                    apply_folder_upload(&dst_parent, &src, "create")
+                                }
+                            };
+                            win_shell::cleanup_if_mtp_temp(&src);
+                            match res {
+                                Ok(result) => json_response(200, &result),
+                                Err(e) if e == CANCELLED_ERR => json_response(
+                                    200,
+                                    &json!({ "cancelled": true, "message": "Upload cancelled — all uploaded items were removed." }),
+                                ),
+                                Err(e) => err_response(400, e),
+                            }
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/upload/folder/upload-into-parent") => {
+            match read_json_body::<UploadFolderIntoParentReq>(&mut req) {
+                Ok(body) => {
+                    let parent = body.parent_path.trim().replace('\\', "/");
+                    let parent = parent.trim_matches('/').to_string();
+                    let src = if win_shell::is_mtp_token(&body.source_path) {
+                        match win_shell::stage_pending_token(&body.source_path, &state.progress) {
+                            Ok(pf) => pf.path().to_path_buf(),
+                            Err(e) if e == CANCELLED_ERR => {
+                                let _ = req.respond(json_response(
+                                    200,
+                                    &json!({ "cancelled": true, "message": "Operation cancelled." }),
+                                ));
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = req.respond(err_response(400, e));
+                                return;
+                            }
+                        }
+                    } else {
+                        PathBuf::from(&body.source_path)
+                    };
+                    let res = match state.supabase {
+                        Some(ref sb) => sb.upload_folder_into_parent(
+                            &tok,
+                            &parent,
+                            &src,
+                            &user.username,
+                            &state.progress,
+                        ),
+                        None => {
+                            let sub_name = src
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "folder".into());
+                            let _pg = ProgressGuard::start(
+                                &state.progress,
+                                "upload",
+                                format!("Uploading folder '{}' into '{}'...", sub_name, parent),
+                                0,
+                            );
+                            let dst_parent = crate::storage::resolve_safe_path(&state.data_dir, &parent)
+                                .unwrap_or_else(|_| state.data_dir.join(&parent));
+                            apply_folder_upload(&dst_parent, &src, "create")
+                        }
+                    };
+                    win_shell::cleanup_if_mtp_temp(&src);
+                    match res {
+                        Ok(result) => json_response(200, &result),
+                        Err(e) if e == CANCELLED_ERR => json_response(
+                            200,
+                            &json!({ "cancelled": true, "message": "Upload cancelled — all uploaded items were removed." }),
+                        ),
+                        Err(e) => err_response(400, e),
                     }
                 }
                 Err(e) => err_response(400, e),
@@ -1064,6 +1233,10 @@ fn handle_request(state: &AppState, mut req: Request) {
                                             &json!({ "cancelled": false, "result": result }),
                                         )
                                     }
+                                    Err(e) if e == CANCELLED_ERR => json_response(
+                                        200,
+                                        &json!({ "cancelled": true, "message": "Upload cancelled — all uploaded files were removed." }),
+                                    ),
                                     Err(e) => err_response(400, e),
                                 }
                             }

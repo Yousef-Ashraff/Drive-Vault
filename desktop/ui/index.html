@@ -1439,6 +1439,24 @@
     color: var(--primary);
     flex-shrink: 0;
   }
+  .progress-cancel-btn {
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 7px;
+    border: 1px solid #fecaca;
+    background: #fff5f5;
+    color: var(--danger);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .progress-cancel-btn:hover:not(:disabled) {
+    background: #fee2e2;
+  }
+  .progress-cancel-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
   #progress-card.op-delete .progress-pct { color: var(--danger); }
   .progress-track {
     width: 100%;
@@ -1729,6 +1747,7 @@
     <div class="progress-spinner"></div>
     <div class="progress-title" id="progress-title" dir="auto">Working...</div>
     <div class="progress-pct" id="progress-pct"></div>
+    <button type="button" class="progress-cancel-btn" id="btn-progress-cancel">Cancel</button>
   </div>
   <div class="progress-track">
     <div class="progress-fill indeterminate" id="progress-fill"></div>
@@ -1746,8 +1765,9 @@
   const state = {
     token: null,
     user: null,
-    currentFolder: null, // null = root ("My Drive"), string = relative folder path
+    currentFolder: null, // null = root ("My Drive"), string = relative folder path ("A/B/C")
     folders: [],
+    subfolders: [],
     files: [],
     selectedMetaPath: null,
     selectedItem: null, // { path, name, type, fileCount }
@@ -1892,6 +1912,17 @@
     $("progress-title").textContent = p.title || "Working...";
     $("progress-item").textContent = p.current_item || "Please wait...";
 
+    const cancelBtn = $("btn-progress-cancel");
+    if (cancelBtn) {
+      if (p.cancelling) {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling...";
+      } else {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Cancel";
+      }
+    }
+
     const fill = $("progress-fill");
     if (p.indeterminate || !p.total) {
       fill.classList.add("indeterminate");
@@ -1909,6 +1940,19 @@
   async function withProgress(opts, fn) {
     const { operation = "upload", title = "Working...", immediate = true } = opts || {};
     progressRefCount += 1;
+
+    const cancelBtn = $("btn-progress-cancel");
+    if (cancelBtn) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = async () => {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling...";
+        try {
+          await fetch("/api/progress/cancel", { method: "POST" });
+        } catch {}
+      };
+    }
 
     if (immediate) {
       renderProgressCard({
@@ -3330,28 +3374,50 @@
       $("btn-upload-folder").onclick = startUploadFolder;
       $("btn-refresh").onclick = () => softRefresh(false);
     } else {
+      const parts = state.currentFolder.split("/").filter(Boolean);
+      const crumbsHtml = parts.map((seg, i) => {
+        const pathUpTo = parts.slice(0, i + 1).join("/");
+        if (i === parts.length - 1) {
+          return `<span class="crumb-sep">/</span><span class="crumb-current" dir="auto">${esc(seg)}</span>`;
+        }
+        return `<span class="crumb-sep">/</span><button class="crumb-btn crumb-seg-btn" data-crumb="${esc(pathUpTo)}" type="button" dir="auto">${esc(seg)}</button>`;
+      }).join("");
+      const subCount = (state.subfolders || []).length;
+      const badgeText = subCount > 0
+        ? `${subCount} folder(s) · ${state.files.length} file(s)`
+        : `${state.files.length} file(s)`;
       bc.innerHTML = `
         <button class="crumb-btn" id="btn-back-root" type="button">&larr; My Drive</button>
-        <span class="crumb-sep">/</span>
-        <span class="crumb-current" dir="auto">${esc(state.currentFolder)}</span>
-        <span class="crumb-count" id="item-count-badge">${state.files.length} file(s)</span>
+        ${crumbsHtml}
+        <span class="crumb-count" id="item-count-badge">${badgeText}</span>
       `;
+      const curName = parts[parts.length - 1] || state.currentFolder;
       actions.innerHTML = `
-        <button class="btn btn-secondary" id="btn-folder-meta" type="button">Folder Info &amp; Download</button>
-        <button class="btn btn-danger-outline" id="btn-delete-current-folder" type="button">Delete Folder</button>
+        <button class="btn btn-secondary" id="btn-create-folder" type="button">New Folder</button>
+        <button class="btn btn-secondary" id="btn-upload-subfolder" type="button">Upload Folder</button>
         <button class="btn btn-primary" id="btn-upload-files" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
           Upload File(s)
         </button>
+        <button class="btn btn-secondary" id="btn-folder-meta" type="button" title="Folder Info & Download">Info</button>
+        <button class="btn btn-danger-outline" id="btn-delete-current-folder" type="button" title="Delete Folder">Delete</button>
         <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh &amp; Sync Google Drive (Ctrl+R)">&#x21bb;</button>
       `;
       $("btn-back-root").onclick = () => {
         state.currentFolder = null;
         loadCurrentView();
       };
+      bc.querySelectorAll(".crumb-seg-btn").forEach((b) => {
+        b.onclick = () => {
+          state.currentFolder = b.dataset.crumb;
+          loadCurrentView();
+        };
+      });
+      $("btn-create-folder").onclick = promptCreateFolder;
+      $("btn-upload-subfolder").onclick = startUploadFolder;
       $("btn-folder-meta").onclick = () => openMetadata(state.currentFolder);
       $("btn-delete-current-folder").onclick = () =>
-        confirmDelete(state.currentFolder, state.currentFolder, "folder", state.files.length);
+        confirmDelete(state.currentFolder, curName, "folder", state.files.length);
       $("btn-upload-files").onclick = startUploadFiles;
       $("btn-refresh").onclick = () => softRefresh(false);
     }
@@ -3460,9 +3526,9 @@
   async function loadFolderFiles(folderRel) {
     try {
       const data = await api(`/api/folder-files?path=${encodeURIComponent(folderRel)}`);
+      state.subfolders = data.subfolders || [];
       state.files = data.files || [];
-      const badge = $("item-count-badge");
-      if (badge) badge.textContent = `${state.files.length} file(s)`;
+      renderToolbar();
       renderFileTable();
     } catch (err) {
       showToast(err.message, "error");
@@ -3473,7 +3539,10 @@
 
   function renderFileTable() {
     const panel = $("content-panel");
-    if (!state.files.length) {
+    const subs = state.subfolders || [];
+    const files = state.files || [];
+
+    if (!subs.length && !files.length) {
       panel.innerHTML = `
         <div class="empty-state">
           <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.5">
@@ -3481,11 +3550,61 @@
             <polyline points="13 2 13 9 20 9"></polyline>
           </svg>
           <h3>This folder is empty</h3>
-          <p>Drag &amp; drop one or multiple files anywhere here, or click <strong>Upload File(s)</strong> above.</p>
+          <p>Drag &amp; drop folders or files here, or use <strong>New Folder</strong>, <strong>Upload Folder</strong>, or <strong>Upload File(s)</strong> above.</p>
         </div>
       `;
       return;
     }
+
+    panel.innerHTML = "";
+
+    if (subs.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "folder-grid";
+      grid.style.marginBottom = files.length ? "18px" : "0";
+      for (const f of subs) {
+        const card = document.createElement("div");
+        card.className = "folder-card";
+        card.innerHTML = `
+          <div class="folder-card-top">
+            <div class="folder-icon-wrap">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>
+              </svg>
+            </div>
+            <div class="card-actions">
+              <button class="card-info-btn card-del-btn" title="Delete Subfolder" type="button">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                  <path d="M10 11v6"></path>
+                  <path d="M14 11v6"></path>
+                  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="folder-card-name" dir="auto">${esc(f.name)}</div>
+          <div class="folder-card-meta">
+            <span>${f.file_count} file(s)</span>
+            <span>${esc(f.total_size_human)}</span>
+          </div>
+        `;
+        card.dataset.path = f.relative_path;
+        card.onclick = () => {
+          state.currentFolder = f.relative_path;
+          loadCurrentView();
+        };
+        card.querySelector(".card-del-btn").onclick = (e) => {
+          e.stopPropagation();
+          confirmDelete(f.relative_path, f.name, "folder", f.file_count);
+        };
+        grid.appendChild(card);
+      }
+      panel.appendChild(grid);
+    }
+
+    if (!files.length) return;
 
     const table = document.createElement("table");
     table.className = "file-table";
@@ -4101,7 +4220,7 @@
             try {
               const res = await api("/api/folders", {
                 method: "POST",
-                body: JSON.stringify({ name }),
+                body: JSON.stringify({ name, parent_path: state.currentFolder || "" }),
               });
               closeModal();
               showToast(`Created folder "${res.folder.name}".`, "success");
@@ -4153,6 +4272,12 @@
                 body: JSON.stringify({ source_path: insp.source_path, mode: "create" }),
               })
           );
+          if (applied && applied.cancelled) {
+            showToast(applied.message || "Upload cancelled — all uploaded items were removed.", "info");
+            await loadCurrentView();
+            resolve();
+            return;
+          }
           logClient("UPLOAD", `apply[create] ok: ${applied.message || ""}`);
           showToast(applied.message, "success");
           await loadCurrentView();
@@ -4280,7 +4405,29 @@
   }
 
   async function startUploadFolder() {
-    logClient("UPLOAD", "Upload Folder clicked");
+    logClient("UPLOAD", `Upload Folder clicked parent=${state.currentFolder || "<root>"}`);
+    if (state.currentFolder) {
+      try {
+        const data = await withProgress(
+          { operation: "upload", title: `Uploading subfolder into "${state.currentFolder}"...`, immediate: true },
+          () =>
+            api("/api/upload/folder/pick-into-parent", {
+              method: "POST",
+              body: JSON.stringify({ parent_path: state.currentFolder }),
+            })
+        );
+        if (data && data.cancelled) {
+          if (data.message) showToast(data.message, "info");
+          await loadCurrentView();
+          return;
+        }
+        showToast(data.message || "Subfolder uploaded.", "success");
+        await loadCurrentView();
+      } catch (err) {
+        showErrorModal("Folder Upload Error", err.message);
+      }
+      return;
+    }
     try {
       const data = await withProgress(
         { operation: "inspect", title: "Select a folder to upload...", immediate: true },
@@ -4291,6 +4438,7 @@
         return;
       }
       if (data.cancelled) {
+        if (data.message) showToast(data.message, "info");
         logClient("UPLOAD", "Upload Folder cancelled by user/dialog");
         return;
       }
@@ -4346,7 +4494,9 @@
           })
       );
       if (data.cancelled) {
+        if (data.message) showToast(data.message, "info");
         logClient("UPLOAD", "Upload Files cancelled");
+        await loadCurrentView();
         return;
       }
       await handleFileUploadResult(data.result);
@@ -4387,20 +4537,22 @@
           "On My Drive you can drop entire folders. Open any folder to drop single or multiple files into it.";
       }
     } else {
-      // Inside a selected folder expects file(s)
-      if (files.length > 0) {
+      // Inside any folder: accept BOTH folders AND files!
+      if (folders.length > 0 && files.length > 0) {
+        dropTitle.textContent = `Drop ${folders.length} folder(s) & ${files.length} file(s) into "${state.currentFolder}"`;
+        dropSub.textContent = "Nested folder structures will be preserved.";
+      } else if (folders.length > 0) {
+        dropTitle.textContent =
+          folders.length === 1
+            ? `Drop folder into "${state.currentFolder}"`
+            : `Drop ${folders.length} folders into "${state.currentFolder}"`;
+        dropSub.textContent = "All subfolders and files inside will be uploaded in the same structure.";
+      } else {
         dropTitle.textContent =
           files.length === 1
             ? `Drop file to upload into "${state.currentFolder}"`
             : `Drop ${files.length} files to upload into "${state.currentFolder}"`;
-        dropSub.textContent =
-          folders.length > 0
-            ? `${files.length} file(s) will be uploaded here (switch to My Drive to upload folders).`
-            : "Release mouse button to check for duplicates and upload.";
-      } else {
-        dropOverlay.classList.add("warn-mode");
-        dropTitle.textContent = "Go to My Drive to drop folders";
-        dropSub.textContent = `Inside "${state.currentFolder}", drop one or multiple files to upload them here.`;
+        dropSub.textContent = "Release mouse button to check for duplicates and upload.";
       }
     }
   };
@@ -4456,41 +4608,58 @@
         }
       }
     } else {
-      // Inside a folder: upload dropped file(s)
-      if (!files.length && folders.length > 0) {
-        showToast(
-          "Go back to My Drive (root) to drop folders. Inside a folder, drop files to upload them.",
-          "warn"
-        );
-        return;
+      // Inside a folder: upload dropped folders AND dropped files
+      for (const f of folders) {
+        try {
+          const data = await withProgress(
+            { operation: "upload", title: `Uploading folder into "${state.currentFolder}"...`, immediate: true },
+            () =>
+              api("/api/upload/folder/upload-into-parent", {
+                method: "POST",
+                body: JSON.stringify({
+                  parent_path: state.currentFolder,
+                  source_path: f.path,
+                }),
+              })
+          );
+          if (data && data.cancelled) {
+            showToast(data.message || "Upload cancelled — all uploaded items were removed.", "info");
+            await loadCurrentView();
+            return;
+          }
+          showToast(data.message || "Subfolder uploaded.", "success");
+          await loadCurrentView();
+        } catch (err) {
+          showErrorModal("Dropped Folder Error", err.message);
+        }
       }
 
-      if (folders.length > 0) {
-        showToast(
-          `Skipped ${folders.length} folder(s) — switch to My Drive to upload folders.`,
-          "warn"
-        );
-      }
-
-      try {
-        const data = await withProgress(
-          {
-            operation: "upload",
-            title: `Uploading ${files.length} file(s) to "${state.currentFolder}"...`,
-            immediate: true,
-          },
-          () =>
-            api("/api/upload/files/upload-paths", {
-              method: "POST",
-              body: JSON.stringify({
-                folder_path: state.currentFolder,
-                source_paths: files.map((f) => f.path),
-              }),
-            })
-        );
-        await handleFileUploadResult(data.result);
-      } catch (err) {
-        showErrorModal("Dropped File Error", err.message);
+      if (files.length > 0) {
+        try {
+          const data = await withProgress(
+            {
+              operation: "upload",
+              title: `Uploading ${files.length} file(s) to "${state.currentFolder}"...`,
+              immediate: true,
+            },
+            () =>
+              api("/api/upload/files/upload-paths", {
+                method: "POST",
+                body: JSON.stringify({
+                  folder_path: state.currentFolder,
+                  source_paths: files.map((f) => f.path),
+                }),
+              })
+          );
+          if (data && data.cancelled) {
+            showToast(data.message || "Upload cancelled — all uploaded files were removed.", "info");
+            await loadCurrentView();
+            return;
+          }
+          await handleFileUploadResult(data.result);
+        } catch (err) {
+          showErrorModal("Dropped File Error", err.message);
+        }
       }
     }
   };

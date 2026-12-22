@@ -19,9 +19,27 @@ use crate::progress::{ProgressGuard, ProgressTracker};
 use crate::search::{normalize_text, score_candidate, RecentSearchEntry, SearchSuggestion};
 use crate::storage::{
     build_storage_usage, format_size, hash_file, make_storage_breakdown,
-    validate_folder_name, DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderItem,
-    FolderUploadInspection, FolderUploadResult, ItemMetadata, StorageBreakdown, StorageUsage,
+    validate_folder_name, DeleteResult, DiffFileEntry, FileItem, FileUploadResult, FolderContents,
+    FolderItem, FolderUploadInspection, FolderUploadResult, ItemMetadata, StorageBreakdown,
+    StorageUsage,
 };
+
+pub const FOLDER_MARKER_NAME: &str = ".dvfolder";
+pub const CANCELLED_ERR: &str = "__DV_CANCELLED__";
+
+fn is_folder_marker(r: &SbFileRow) -> bool {
+    r.storage_key == "marker" && r.name == FOLDER_MARKER_NAME
+}
+
+fn split_folder_rel(folder_path: &str) -> (String, String) {
+    let trimmed = folder_path.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if let Some((root, sub)) = trimmed.split_once('/') {
+        (root.to_string(), sub.trim_matches('/').to_string())
+    } else {
+        (trimmed.to_string(), String::new())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SupabaseConfig {
@@ -198,6 +216,8 @@ enum UploadAttemptError {
     Permanent(String),
     /// Network, timeout, 429, 5xx, or Google 403 rate limit — retry with backoff.
     Transient(String),
+    /// User pressed Cancel in the progress bar.
+    Cancelled,
 }
 
 pub struct SupabaseBackend {
@@ -1582,6 +1602,9 @@ impl SupabaseBackend {
         let total_mb = file_size as f64 / (1024.0 * 1024.0);
 
         while offset < file_size {
+            if progress.is_cancelled() {
+                return Err(UploadAttemptError::Cancelled);
+            }
             if file_size > GDRIVE_CHUNK_BYTES as u64 {
                 let sent_mb = offset as f64 / (1024.0 * 1024.0);
                 progress.step(
@@ -1684,7 +1707,9 @@ impl SupabaseBackend {
                                         "Retrying chunk for '{file_name}' ({chunk_attempt}/{CHUNK_MAX_RETRIES}) in {wait_s}s..."
                                     ),
                                 );
-                                std::thread::sleep(Duration::from_secs(wait_s));
+                                if progress.sleep_cancelable(wait_s) {
+                                    return Err(UploadAttemptError::Cancelled);
+                                }
                                 if let Ok(status_res) =
                                     self.query_gdrive_upload_offset(&upload_url, file_size)
                                 {
@@ -1711,7 +1736,9 @@ impl SupabaseBackend {
                                     "Network hiccup on '{file_name}' (chunk retry {chunk_attempt}/{CHUNK_MAX_RETRIES} in {wait_s}s)..."
                                 ),
                             );
-                            std::thread::sleep(Duration::from_secs(wait_s));
+                            if progress.sleep_cancelable(wait_s) {
+                                return Err(UploadAttemptError::Cancelled);
+                            }
                             if let Ok(status_res) =
                                 self.query_gdrive_upload_offset(&upload_url, file_size)
                             {
@@ -2226,6 +2253,9 @@ impl SupabaseBackend {
 
         let mut stats: HashMap<String, (usize, u64)> = HashMap::new();
         for f in &files {
+            if is_folder_marker(f) {
+                continue;
+            }
             let entry = stats.entry(f.folder_id.clone()).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += f.size_bytes.max(0) as u64;
@@ -2255,6 +2285,211 @@ impl SupabaseBackend {
         Ok(items)
     }
 
+    pub fn list_folder_contents(
+        &self,
+        token: &str,
+        folder_path: &str,
+    ) -> Result<FolderContents, String> {
+        let (root_name, sub_prefix) = split_folder_rel(folder_path);
+        let folder = self
+            .find_folder_by_name(token, &root_name)?
+            .ok_or_else(|| format!("Folder '{}' not found.", root_name))?;
+        let rows = self.fetch_folder_files_rows(token, &folder.id)?;
+
+        let prefix_lower = if sub_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", sub_prefix.to_lowercase())
+        };
+
+        // Map lower_sub_name -> (display_name, file_count, total_bytes, created_at, modified_at, created_by, uploaded_by, modified_by)
+        let mut sub_map: BTreeMap<
+            String,
+            (
+                String,
+                usize,
+                u64,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        > = BTreeMap::new();
+        let mut direct_files = Vec::new();
+
+        for r in &rows {
+            let rel_norm = r.relative_in_folder.replace('\\', "/");
+            let rel_norm = rel_norm.trim_matches('/');
+            let rel_lower = rel_norm.to_lowercase();
+
+            if !prefix_lower.is_empty() && !rel_lower.starts_with(&prefix_lower) {
+                continue;
+            }
+            let remainder = if prefix_lower.is_empty() {
+                rel_norm
+            } else {
+                &rel_norm[prefix_lower.len()..]
+            };
+            if remainder.is_empty() {
+                continue;
+            }
+
+            let is_marker = is_folder_marker(r);
+            if let Some((child_dir, _rest)) = remainder.split_once('/') {
+                let key = child_dir.to_lowercase();
+                let entry = sub_map.entry(key).or_insert_with(|| {
+                    (
+                        child_dir.to_string(),
+                        0,
+                        0,
+                        fmt_iso_ts(&r.created_at),
+                        fmt_iso_ts(&r.modified_at),
+                        Some(r.created_by.clone()),
+                        r.uploaded_by.clone(),
+                        Some(r.modified_by.clone()),
+                    )
+                });
+                if !is_marker {
+                    entry.1 += 1;
+                    entry.2 += r.size_bytes.max(0) as u64;
+                }
+            } else if !is_marker {
+                direct_files.push(self.file_row_to_item(&folder.name, r));
+            }
+        }
+
+        let current_rel = if sub_prefix.is_empty() {
+            folder.name.clone()
+        } else {
+            format!("{}/{}", folder.name, sub_prefix)
+        };
+
+        let mut subfolders: Vec<FolderItem> = sub_map
+            .into_values()
+            .map(
+                |(name, count, bytes, created_at, modified_at, created_by, uploaded_by, modified_by)| {
+                    let rel_path = format!("{current_rel}/{name}");
+                    FolderItem {
+                        name,
+                        relative_path: rel_path.clone(),
+                        full_path: format!("supabase://{}/{}", self.config.bucket, rel_path),
+                        file_count: count,
+                        total_size_bytes: bytes,
+                        total_size_human: format_size(bytes),
+                        created_at,
+                        modified_at,
+                        created_by,
+                        uploaded_by,
+                        modified_by,
+                    }
+                },
+            )
+            .collect();
+
+        subfolders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        direct_files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        Ok(FolderContents {
+            folder: current_rel,
+            subfolders,
+            files: direct_files,
+        })
+    }
+
+    pub fn create_folder_at(
+        &self,
+        token: &str,
+        parent_path: &str,
+        folder_name: &str,
+        actor: &str,
+    ) -> Result<FolderItem, String> {
+        let parent_trimmed = parent_path.trim().replace('\\', "/");
+        let parent_trimmed = parent_trimmed.trim_matches('/');
+        if parent_trimmed.is_empty() {
+            return self.create_folder(token, folder_name, actor);
+        }
+
+        let clean = validate_folder_name(folder_name)?;
+        let (root_name, sub_prefix) = split_folder_rel(parent_trimmed);
+        let folder = self
+            .find_folder_by_name(token, &root_name)?
+            .ok_or_else(|| format!("Parent folder '{}' not found.", root_name))?;
+
+        let rel_dir = if sub_prefix.is_empty() {
+            clean.clone()
+        } else {
+            format!("{sub_prefix}/{clean}")
+        };
+        let marker_rel = format!("{rel_dir}/{FOLDER_MARKER_NAME}");
+
+        // Check duplicate subfolder
+        let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
+        let check_prefix = format!("{}/", rel_dir.to_lowercase());
+        if existing_rows.iter().any(|r| {
+            r.relative_in_folder
+                .replace('\\', "/")
+                .to_lowercase()
+                .starts_with(&check_prefix)
+        }) {
+            return Err(format!("Folder '{}' already exists here.", clean));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let marker_id = Uuid::new_v4().to_string();
+        self.rest_post_unit(
+            token,
+            "files",
+            &json!({
+                "id": marker_id,
+                "folder_id": folder.id,
+                "name": FOLDER_MARKER_NAME,
+                "relative_in_folder": marker_rel,
+                "normalized_name": normalize_text(FOLDER_MARKER_NAME),
+                "storage_key": "marker",
+                "extension": "",
+                "size_bytes": 0,
+                "sha256": "",
+                "created_by": actor,
+                "created_at": now,
+                "uploaded_by": actor,
+                "uploaded_at": now,
+                "modified_by": actor,
+                "modified_at": now
+            }),
+            None,
+        )?;
+
+        let gdrive_path = format!("{}/{}", folder.name, rel_dir);
+        if self.config.storage_provider == "gdrive" {
+            let drive_id = folder
+                .storage_account_id
+                .as_deref()
+                .and_then(|s| s.strip_prefix("gdrive:"))
+                .map(|s| s.to_string())
+                .or_else(|| self.prefetch_upload_pool(token, None).first_available_drive_id());
+            if let Some(did) = drive_id {
+                let _ = self.gdrive_ensure_folder(token, &did, &gdrive_path);
+            }
+        }
+
+        let rel_path = gdrive_path;
+        Ok(FolderItem {
+            name: clean,
+            relative_path: rel_path.clone(),
+            full_path: format!("supabase://{}/{}", self.config.bucket, rel_path),
+            file_count: 0,
+            total_size_bytes: 0,
+            total_size_human: format_size(0),
+            created_at: fmt_iso_ts(&now),
+            modified_at: fmt_iso_ts(&now),
+            created_by: Some(actor.to_string()),
+            uploaded_by: None,
+            modified_by: Some(actor.to_string()),
+        })
+    }
+
+    #[allow(dead_code)]
     pub fn list_folder_files(&self, token: &str, folder_name: &str) -> Result<Vec<FileItem>, String> {
         let folder = self
             .find_folder_by_name(token, folder_name)?
@@ -2262,6 +2497,7 @@ impl SupabaseBackend {
         let rows = self.fetch_folder_files_rows(token, &folder.id)?;
         let mut items: Vec<FileItem> = rows
             .iter()
+            .filter(|r| !is_folder_marker(r))
             .map(|r| self.file_row_to_item(&folder.name, r))
             .collect();
         items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -2824,6 +3060,9 @@ impl SupabaseBackend {
         let mut hashed_idx = 0usize;
 
         for (key, (rel, sz, full_path)) in &local_entries {
+            if progress.is_cancelled() {
+                return Err(CANCELLED_ERR.to_string());
+            }
             match dst_snap.get(key) {
                 None => new_files.push(DiffFileEntry {
                     relative_path: rel.clone(),
@@ -3066,6 +3305,9 @@ impl SupabaseBackend {
                         );
                         break;
                     }
+                    Err(UploadAttemptError::Cancelled) => {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
                     Err(UploadAttemptError::Transient(e)) => {
                         last_err = format!("{target_label}: {e}");
                         if attempt <= UPLOAD_MAX_RETRIES {
@@ -3078,7 +3320,9 @@ impl SupabaseBackend {
                                     target_label, attempt, UPLOAD_MAX_RETRIES, delay_secs
                                 ),
                             );
-                            std::thread::sleep(Duration::from_secs(delay_secs));
+                            if progress.sleep_cancelable(delay_secs) {
+                                return Err(CANCELLED_ERR.to_string());
+                            }
                         } else {
                             progress.step(
                                 file_idx,
@@ -3226,7 +3470,12 @@ impl SupabaseBackend {
                 let mut failed_files = Vec::new();
 
                 let mut set_storage_account = false;
+                let mut cancelled = false;
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
+                    if progress.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     match self.upload_file_with_pipeline(
                         token,
                         &folder.id,
@@ -3260,6 +3509,10 @@ impl SupabaseBackend {
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
                         }
+                        Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                            cancelled = true;
+                            break;
+                        }
                         Err(err) => {
                             crate::logger::log(
                                 "UPLOAD",
@@ -3269,6 +3522,57 @@ impl SupabaseBackend {
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
                     }
+                }
+
+                if cancelled {
+                    progress.set_rollback_status(format!(
+                        "Cancelling & removing uploaded folder '{}'...",
+                        folder.name
+                    ));
+                    crate::logger::log(
+                        "CANCEL",
+                        &format!(
+                            "Rolling back folder upload '{}' ({} file(s) uploaded so far)",
+                            folder.name,
+                            copied_paths.len()
+                        ),
+                    );
+                    let live_tok = self.fresh_token(token);
+                    if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                        let keys: Vec<String> = rows
+                            .iter()
+                            .filter(|r| !is_folder_marker(r))
+                            .map(|r| r.storage_key.clone())
+                            .collect();
+                        self.storage_delete_keys(&live_tok, &keys);
+                        for r in &rows {
+                            let _ = self.rest_delete(
+                                &live_tok,
+                                "activity_log",
+                                &[
+                                    ("target_type", "eq.file".into()),
+                                    ("target_id", format!("eq.{}", r.id)),
+                                ],
+                            );
+                        }
+                    }
+                    if self.config.storage_provider == "gdrive" {
+                        self.gdrive_delete_folder(&live_tok, "*", &folder.name, false);
+                    }
+                    let _ = self.rest_delete(
+                        &live_tok,
+                        "activity_log",
+                        &[
+                            ("target_type", "eq.folder".into()),
+                            ("target_id", format!("eq.{}", folder.id)),
+                        ],
+                    );
+                    let _ = self.rest_delete(
+                        &live_tok,
+                        "folders",
+                        &[("id", format!("eq.{}", folder.id))],
+                    );
+                    return Err(CANCELLED_ERR.to_string());
                 }
 
                 let copied = copied_paths.len();
@@ -3566,6 +3870,208 @@ impl SupabaseBackend {
         }
     }
 
+    /// Upload a local folder (preserving its entire nested subfolder tree) INSIDE an existing folder path.
+    pub fn upload_folder_into_parent(
+        &self,
+        token: &str,
+        parent_folder_path: &str,
+        source_folder: &Path,
+        actor: &str,
+        progress: &ProgressTracker,
+    ) -> Result<FolderUploadResult, String> {
+        if !source_folder.exists() || !source_folder.is_dir() {
+            return Err("Selected source is not a valid folder.".into());
+        }
+        let sub_name = source_folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .ok_or_else(|| "Cannot determine folder name.".to_string())?;
+        let (root_name, parent_sub) = split_folder_rel(parent_folder_path);
+        let folder = self
+            .find_folder_by_name(token, &root_name)?
+            .ok_or_else(|| format!("Parent folder '{}' not found.", root_name))?;
+
+        let target_prefix = if parent_sub.is_empty() {
+            sub_name.clone()
+        } else {
+            format!("{parent_sub}/{sub_name}")
+        };
+
+        let source_files: Vec<(PathBuf, String)> = WalkDir::new(source_folder)
+            .min_depth(1)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| {
+                let rel = e
+                    .path()
+                    .strip_prefix(source_folder)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Some((e.path().to_path_buf(), format!("{target_prefix}/{rel}")))
+            })
+            .collect();
+
+        let total = source_files.len();
+        let _guard = ProgressGuard::start(
+            progress,
+            "upload",
+            format!("Uploading folder '{}' into '{}'", sub_name, parent_folder_path),
+            total,
+        );
+
+        let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
+        let affinity = Self::detect_folder_affinity(&existing_rows).or_else(|| {
+            folder
+                .storage_account_id
+                .as_deref()
+                .and_then(|s| s.strip_prefix("gdrive:"))
+                .map(|s| s.to_string())
+        });
+        let existing_set: Vec<String> = existing_rows
+            .iter()
+            .map(|r| r.relative_in_folder.replace('\\', "/").to_lowercase())
+            .collect();
+
+        progress.step(0, total, "Checking storage capacities...");
+        let mut pool = self.prefetch_upload_pool(token, affinity);
+
+        // If empty folder, create a folder marker so it appears in the UI
+        let mut created_marker_id: Option<String> = None;
+        if source_files.is_empty() {
+            let marker_rel = format!("{target_prefix}/{FOLDER_MARKER_NAME}");
+            if !existing_set.contains(&marker_rel.to_lowercase()) {
+                let mid = Uuid::new_v4().to_string();
+                let now = Utc::now().to_rfc3339();
+                let _ = self.rest_post_unit(
+                    token,
+                    "files",
+                    &json!({
+                        "id": mid,
+                        "folder_id": folder.id,
+                        "name": FOLDER_MARKER_NAME,
+                        "relative_in_folder": marker_rel,
+                        "normalized_name": normalize_text(FOLDER_MARKER_NAME),
+                        "storage_key": "marker",
+                        "extension": "",
+                        "size_bytes": 0,
+                        "sha256": "",
+                        "created_by": actor,
+                        "created_at": now,
+                        "uploaded_by": actor,
+                        "uploaded_at": now,
+                        "modified_by": actor,
+                        "modified_at": now
+                    }),
+                    None,
+                );
+                created_marker_id = Some(mid);
+            }
+            if self.config.storage_provider == "gdrive" {
+                if let Some(did) = pool.first_available_drive_id() {
+                    let _ = self.gdrive_ensure_folder(token, &did, &format!("{}/{}", folder.name, target_prefix));
+                }
+            }
+        }
+
+        let mut uploaded_rels: Vec<String> = Vec::new();
+        let mut uploaded_full_paths: Vec<String> = Vec::new();
+        let mut failed_files: Vec<String> = Vec::new();
+        let mut cancelled = false;
+
+        for (idx, (local_path, rel_in_folder)) in source_files.iter().enumerate() {
+            if progress.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if existing_set.contains(&rel_in_folder.to_lowercase()) {
+                progress.step(idx + 1, total, format!("Skipped existing: {rel_in_folder}"));
+                continue;
+            }
+            match self.upload_file_with_pipeline(
+                token,
+                &folder.id,
+                &folder.name,
+                local_path,
+                rel_in_folder,
+                actor,
+                "Uploaded file",
+                &mut pool,
+                progress,
+                idx,
+                total,
+            ) {
+                Ok((full_rel, _)) => {
+                    uploaded_rels.push(rel_in_folder.clone());
+                    uploaded_full_paths.push(full_rel);
+                    progress.step(idx + 1, total, rel_in_folder);
+                }
+                Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                Err(err) => {
+                    failed_files.push(format!("{rel_in_folder} ({err})"));
+                    progress.step(idx + 1, total, format!("Failed: {rel_in_folder}"));
+                }
+            }
+        }
+
+        if cancelled {
+            progress.set_rollback_status(format!(
+                "Cancelling & removing uploaded files from '{}'...",
+                sub_name
+            ));
+            let live_tok = self.fresh_token(token);
+            if let Some(mid) = created_marker_id {
+                let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{mid}"))]);
+            }
+            if !uploaded_rels.is_empty() {
+                if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                    let uploaded_lower: Vec<String> =
+                        uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
+                    let to_remove: Vec<&SbFileRow> = rows
+                        .iter()
+                        .filter(|r| {
+                            uploaded_lower.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase())
+                        })
+                        .collect();
+                    let keys: Vec<String> = to_remove
+                        .iter()
+                        .filter(|r| !is_folder_marker(r))
+                        .map(|r| r.storage_key.clone())
+                        .collect();
+                    self.storage_delete_keys(&live_tok, &keys);
+                    for r in to_remove {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    }
+                }
+            }
+            return Err(CANCELLED_ERR.to_string());
+        }
+
+        let copied = uploaded_full_paths.len();
+        if copied == 0 && !failed_files.is_empty() {
+            return Err(failed_files.into_iter().take(5).collect::<Vec<_>>().join("; "));
+        }
+        let message = if failed_files.is_empty() {
+            format!("Uploaded folder '{}' ({} file(s)) into '{}'.", sub_name, copied, parent_folder_path)
+        } else {
+            format!(
+                "Uploaded {}/{} file(s) of '{}' into '{}'. {} failed.",
+                copied, total, sub_name, parent_folder_path, failed_files.len()
+            )
+        };
+        Ok(FolderUploadResult {
+            folder_name: format!("{}/{}", folder.name, target_prefix),
+            mode: "create".into(),
+            copied_files: copied,
+            copied_relative_paths: uploaded_full_paths,
+            message,
+        })
+    }
+
     pub fn upload_files_to_folder(
         &self,
         token: &str,
@@ -3578,6 +4084,7 @@ impl SupabaseBackend {
         if trimmed.is_empty() {
             return Err("You must open a folder first before uploading files.".into());
         }
+        let (root_name, sub_prefix) = split_folder_rel(trimmed);
         let valid_files: Vec<&PathBuf> = source_files
             .iter()
             .filter(|p| p.exists() && p.is_file())
@@ -3591,11 +4098,11 @@ impl SupabaseBackend {
         );
 
         let folder = self
-            .find_folder_by_name(token, trimmed)?
-            .ok_or_else(|| format!("Target folder '{}' does not exist.", trimmed))?;
+            .find_folder_by_name(token, &root_name)?
+            .ok_or_else(|| format!("Target folder '{}' does not exist.", root_name))?;
 
         let existing_rows = self.fetch_folder_files_rows(token, &folder.id)?;
-        let was_empty = existing_rows.is_empty();
+        let was_empty = existing_rows.iter().all(is_folder_marker);
         let affinity = Self::detect_folder_affinity(&existing_rows).or_else(|| {
             folder
                 .storage_account_id
@@ -3605,23 +4112,34 @@ impl SupabaseBackend {
         });
         let mut existing_names: Vec<String> = existing_rows
             .into_iter()
-            .map(|f| f.relative_in_folder.to_lowercase())
+            .map(|f| f.relative_in_folder.replace('\\', "/").to_lowercase())
             .collect();
 
         progress.step(0, total, "Checking storage capacities...");
         let mut pool = self.prefetch_upload_pool(token, affinity);
 
         let mut uploaded = Vec::new();
+        let mut uploaded_rels = Vec::new();
         let mut already_exists = Vec::new();
         let mut failed_files = Vec::new();
         let mut cleaned_empty_ghost = false;
+        let mut cancelled = false;
 
         for (idx, src) in valid_files.iter().enumerate() {
+            if progress.is_cancelled() {
+                cancelled = true;
+                break;
+            }
             let file_name = match src.file_name().and_then(|n| n.to_str()) {
                 Some(n) => n.to_string(),
                 None => continue,
             };
-            let lower = file_name.to_lowercase();
+            let rel_in_folder = if sub_prefix.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{sub_prefix}/{file_name}")
+            };
+            let lower = rel_in_folder.to_lowercase();
             if existing_names.contains(&lower) {
                 already_exists.push(file_name);
                 progress.step(idx + 1, total, "Skipped duplicate");
@@ -3633,7 +4151,7 @@ impl SupabaseBackend {
                 &folder.id,
                 &folder.name,
                 src,
-                &file_name,
+                &rel_in_folder,
                 actor,
                 "Uploaded file",
                 &mut pool,
@@ -3660,13 +4178,46 @@ impl SupabaseBackend {
                     }
                     existing_names.push(lower);
                     uploaded.push(file_name.clone());
+                    uploaded_rels.push(rel_in_folder);
                     progress.step(idx + 1, total, &file_name);
+                }
+                Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                    cancelled = true;
+                    break;
                 }
                 Err(err) => {
                     failed_files.push(format!("{file_name} ({err})"));
                     progress.step(idx + 1, total, format!("Failed: {file_name}"));
                 }
             }
+        }
+
+        if cancelled {
+            progress.set_rollback_status("Cancelling & removing uploaded files...");
+            if !uploaded_rels.is_empty() {
+                let live_tok = self.fresh_token(token);
+                if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
+                    let uploaded_lower: Vec<String> =
+                        uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
+                    let to_remove: Vec<&SbFileRow> = rows
+                        .iter()
+                        .filter(|r| {
+                            uploaded_lower
+                                .contains(&r.relative_in_folder.replace('\\', "/").to_lowercase())
+                        })
+                        .collect();
+                    let keys: Vec<String> = to_remove
+                        .iter()
+                        .filter(|r| !is_folder_marker(r))
+                        .map(|r| r.storage_key.clone())
+                        .collect();
+                    self.storage_delete_keys(&live_tok, &keys);
+                    for r in to_remove {
+                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("eq.{}", r.id))]);
+                    }
+                }
+            }
+            return Err(CANCELLED_ERR.to_string());
         }
 
         if !uploaded.is_empty() {
@@ -3923,6 +4474,69 @@ impl SupabaseBackend {
             format!("Deleting '{}'", relative_path),
             0,
         );
+        let trimmed = relative_path.trim().replace('\\', "/");
+        let trimmed = trimmed.trim_matches('/');
+        if trimmed.contains('/') {
+            let (root_name, sub_part) = split_folder_rel(trimmed);
+            let folder = self
+                .find_folder_by_name(token, &root_name)?
+                .ok_or_else(|| format!("Folder '{}' not found.", root_name))?;
+            let files = self.fetch_folder_files_rows(token, &folder.id)?;
+            let sub_lower = sub_part.to_lowercase();
+            let prefix_lower = format!("{sub_lower}/");
+            let sub_rows: Vec<&SbFileRow> = files
+                .iter()
+                .filter(|f| {
+                    f.relative_in_folder
+                        .replace('\\', "/")
+                        .to_lowercase()
+                        .starts_with(&prefix_lower)
+                })
+                .collect();
+            if !sub_rows.is_empty() {
+                let total = sub_rows.len() + 1;
+                progress.step(0, total, format!("Removing subfolder '{sub_part}'..."));
+                let keys: Vec<String> = sub_rows
+                    .iter()
+                    .filter(|r| !is_folder_marker(r))
+                    .map(|r| r.storage_key.clone())
+                    .collect();
+                self.storage_delete_keys(token, &keys);
+                for (idx, r) in sub_rows.iter().enumerate() {
+                    if progress.is_cancelled() {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                    let _ = self.rest_delete(
+                        token,
+                        "activity_log",
+                        &[
+                            ("target_type", "eq.file".into()),
+                            ("target_id", format!("eq.{}", r.id)),
+                        ],
+                    );
+                    let _ = self.rest_delete(token, "files", &[("id", format!("eq.{}", r.id))]);
+                    progress.step(idx + 1, total, &r.name);
+                }
+                let disp_name = sub_part
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&sub_part)
+                    .to_string();
+                let now = Utc::now().to_rfc3339();
+                let _ = self.rest_patch(
+                    token,
+                    "folders",
+                    &[("id", format!("eq.{}", folder.id))],
+                    &json!({ "modified_by": actor, "modified_at": now }),
+                );
+                return Ok(DeleteResult {
+                    item_type: "folder".into(),
+                    name: disp_name.clone(),
+                    relative_path: format!("{}/{}", folder.name, sub_part),
+                    message: format!("Deleted subfolder '{}'.", disp_name),
+                });
+            }
+        }
         let (folder, file_opt) = self.resolve_target(token, relative_path)?;
         match file_opt {
             None => {

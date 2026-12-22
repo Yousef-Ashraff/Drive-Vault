@@ -267,6 +267,11 @@ mod imp {
         let mut last_report = std::time::Instant::now();
 
         loop {
+            if progress.is_cancelled() {
+                drop(out);
+                let _ = fs::remove_file(dest_file);
+                return Err(crate::supabase::CANCELLED_ERR.to_string());
+            }
             let mut read = 0u32;
             let hr = unsafe {
                 stream.Read(
@@ -322,6 +327,9 @@ mod imp {
         };
 
         loop {
+            if progress.is_cancelled() {
+                return Err(crate::supabase::CANCELLED_ERR.to_string());
+            }
             let mut fetched = 0u32;
             let mut arr: [Option<IShellItem>; 1] = [None];
             let hr = unsafe { enumerator.Next(&mut arr, Some(&mut fetched)) };
@@ -345,6 +353,9 @@ mod imp {
                     failed,
                     depth + 1,
                 ) {
+                    if e == crate::supabase::CANCELLED_ERR {
+                        return Err(e);
+                    }
                     failed.push(format!("{safe_name} ({e})"));
                     log("MTP", &format!("Subfolder '{safe_name}' error: {e}"));
                 }
@@ -380,6 +391,9 @@ mod imp {
                                     format_mb(*total_bytes)
                                 ),
                             );
+                        }
+                        Err(e) if e == crate::supabase::CANCELLED_ERR => {
+                            return Err(e);
                         }
                         Err(e) => {
                             failed.push(format!("{safe_name} ({e})"));

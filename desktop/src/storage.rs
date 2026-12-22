@@ -45,6 +45,13 @@ pub struct FileItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderContents {
+    pub folder: String,
+    pub subfolders: Vec<FolderItem>,
+    pub files: Vec<FileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemMetadata {
     pub name: String,
     pub item_type: String, // "folder" | "file"
@@ -427,6 +434,115 @@ pub fn list_root_folders(data_dir: &Path) -> Result<Vec<FolderItem>, String> {
 
     folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(folders)
+}
+
+pub fn list_folder_contents(data_dir: &Path, folder_rel: &str) -> Result<FolderContents, String> {
+    let trimmed = folder_rel.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/').to_string();
+    let folder_path = resolve_safe_path(data_dir, &trimmed)?;
+    if !folder_path.exists() || !folder_path.is_dir() {
+        return Err(format!("Folder '{}' not found.", trimmed));
+    }
+
+    let mut subfolders = Vec::new();
+    let mut files = Vec::new();
+    let entries =
+        fs::read_dir(&folder_path).map_err(|e| format!("Failed to read folder '{}': {e}", trimmed))?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if path.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel_path = if trimmed.is_empty() {
+                name.clone()
+            } else {
+                format!("{trimmed}/{name}")
+            };
+            let mut file_count = 0usize;
+            let mut total_size = 0u64;
+            for sub in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
+                if sub.file_type().is_file() {
+                    file_count += 1;
+                    if let Ok(m) = sub.metadata() {
+                        total_size += m.len();
+                    }
+                }
+            }
+            subfolders.push(FolderItem {
+                name,
+                relative_path: rel_path,
+                full_path: path.to_string_lossy().to_string(),
+                file_count,
+                total_size_bytes: total_size,
+                total_size_human: format_size(total_size),
+                created_at: format_time(meta.created()),
+                modified_at: format_time(meta.modified()),
+                created_by: None,
+                uploaded_by: None,
+                modified_by: None,
+            });
+        } else if path.is_file() {
+            if let Some(item) = build_file_item(data_dir, &path) {
+                files.push(item);
+            }
+        }
+    }
+
+    subfolders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(FolderContents {
+        folder: trimmed,
+        subfolders,
+        files,
+    })
+}
+
+pub fn create_folder_at(
+    data_dir: &Path,
+    parent_path: &str,
+    folder_name: &str,
+) -> Result<FolderItem, String> {
+    let parent_trimmed = parent_path.trim().replace('\\', "/");
+    let parent_trimmed = parent_trimmed.trim_matches('/');
+    if parent_trimmed.is_empty() {
+        return create_folder(data_dir, folder_name);
+    }
+
+    let clean_name = validate_folder_name(folder_name)?;
+    let parent_dir = resolve_safe_path(data_dir, parent_trimmed)?;
+    if !parent_dir.exists() || !parent_dir.is_dir() {
+        return Err(format!("Parent folder '{}' not found.", parent_trimmed));
+    }
+    if let Some(existing) = find_existing_root_folder(&parent_dir, &clean_name) {
+        let ex_name = existing
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or(clean_name);
+        return Err(format!("Folder '{}' already exists here.", ex_name));
+    }
+
+    let new_dir = parent_dir.join(&clean_name);
+    fs::create_dir_all(&new_dir).map_err(|e| format!("Failed to create folder: {e}"))?;
+    let meta = fs::metadata(&new_dir).map_err(|e| format!("Failed to read folder metadata: {e}"))?;
+    let rel_path = format!("{parent_trimmed}/{clean_name}");
+
+    Ok(FolderItem {
+        name: clean_name,
+        relative_path: rel_path,
+        full_path: new_dir.to_string_lossy().to_string(),
+        file_count: 0,
+        total_size_bytes: 0,
+        total_size_human: format_size(0),
+        created_at: format_time(meta.created()),
+        modified_at: format_time(meta.modified()),
+        created_by: None,
+        uploaded_by: None,
+        modified_by: None,
+    })
 }
 
 pub fn list_folder_files(data_dir: &Path, folder_rel: &str) -> Result<Vec<FileItem>, String> {
