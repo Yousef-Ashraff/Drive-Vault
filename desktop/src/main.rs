@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access_control;
 mod auth;
 mod clipboard;
 mod logger;
@@ -34,6 +35,7 @@ fn load_app_icon() -> Option<Icon> {
     Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
 }
 
+use crate::access_control::AccessControlManager;
 use crate::auth::AuthManager;
 use crate::metadata::MetadataStore;
 use crate::progress::ProgressTracker;
@@ -158,6 +160,7 @@ fn main() {
         progress: ProgressTracker::new(),
         undo: UndoManager::new(&app_data_dir),
         upload_queue: UploadQueueManager::new(&app_data_dir),
+        access: AccessControlManager::new(&app_data_dir),
     });
     drop(progress);
     let state_for_loop = Arc::clone(&state);
@@ -258,15 +261,19 @@ fn main() {
     let monitor_proxy = proxy.clone();
     let monitor_state = Arc::clone(&state_for_loop);
     std::thread::spawn(move || {
-        let mut was_uploading = false;
+        let mut was_busy = false;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(std::time::Duration::from_millis(400));
             let snap = monitor_state.progress.snapshot();
-            let is_uploading = snap.active && snap.operation == "upload";
-            if was_uploading && !is_uploading {
+            let is_busy = snap.active
+                && matches!(
+                    snap.operation.as_str(),
+                    "upload" | "inspect" | "download" | "delete"
+                );
+            if was_busy && !is_busy {
                 let _ = monitor_proxy.send_event(UserEvent::BackgroundUploadFinished);
             }
-            was_uploading = is_uploading;
+            was_busy = is_busy;
         }
     });
 
@@ -279,17 +286,25 @@ fn main() {
                 ..
             } => {
                 let snap = state_for_loop.progress.snapshot();
-                if snap.active && snap.operation == "upload" {
+                let is_busy = snap.active
+                    && matches!(
+                        snap.operation.as_str(),
+                        "upload" | "inspect" | "download" | "delete"
+                    );
+                if is_busy {
                     hidden_for_upload = true;
                     window.set_visible(false);
                     logger::log(
                         "TRAY",
-                        "Window closed during active upload — hiding to system tray to keep uploading",
+                        &format!(
+                            "Window closed during active '{}' ({}) — hiding to system tray",
+                            snap.operation, snap.title
+                        ),
                     );
                     if let Some(ref t) = tray {
                         t.show_balloon(
-                            "Drive Vault — Uploading in Background",
-                            "Your upload is still running. Double-click the tray icon to reopen.",
+                            "Drive Vault — Running in Background",
+                            "Your upload/transfer is still running. Click the tray icon to reopen.",
                         );
                     }
                 } else {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use url::Url;
 
+use crate::access_control::AccessControlManager;
 use crate::auth::{AuthManager, PublicUser};
 use crate::clipboard::read_clipboard_paths;
 use crate::logger;
@@ -35,6 +36,7 @@ pub struct AppState {
     pub progress: ProgressTracker,
     pub undo: UndoManager,
     pub upload_queue: UploadQueueManager,
+    pub access: AccessControlManager,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +149,28 @@ struct RemoveMemberReq {
 }
 
 #[derive(Deserialize)]
+struct AccessSetReq {
+    path: String,
+    #[serde(default)]
+    allowed_users: Vec<String>,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    clear_password: bool,
+}
+
+#[derive(Deserialize)]
+struct AccessCheckReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct AccessUnlockReq {
+    path: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
 struct ClientLogReq {
     tag: Option<String>,
     message: String,
@@ -210,6 +234,36 @@ fn get_auth_token(req: &Request) -> Option<String> {
 struct ActiveAuth {
     token: String,
     user: PublicUser,
+}
+
+fn is_user_admin(state: &AppState, tok: &str) -> bool {
+    match state.supabase {
+        Some(ref sb) => sb
+            .get_admin_storage_status(tok)
+            .ok()
+            .and_then(|v| v.get("is_admin").and_then(|x| x.as_bool()))
+            .unwrap_or(false),
+        None => true,
+    }
+}
+
+fn sync_access_from_cloud(state: &AppState, tok: &str) {
+    if let Some(ref sb) = state.supabase {
+        if let Some(json_str) = sb.download_access_rules_json(tok) {
+            state.access.load_from_json_str(&json_str);
+        }
+    }
+}
+
+fn err_access_denied(reason: &str, requires_password: bool) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(
+        403,
+        &json!({
+            "error": reason,
+            "requires_password": requires_password,
+            "access_denied": true
+        }),
+    )
 }
 
 fn require_auth(state: &AppState, req: &Request) -> Result<ActiveAuth, String> {
@@ -705,8 +759,111 @@ fn handle_request(state: &AppState, mut req: Request) {
             Err(e) => err_response(400, e),
         },
 
+        (Method::Get, "/api/access/summary") => {
+            sync_access_from_cloud(state, &tok);
+            let is_admin = is_user_admin(state, &tok);
+            let summary = state.access.all_summary();
+            json_response(
+                200,
+                &json!({
+                    "is_admin": is_admin,
+                    "rules": summary
+                }),
+            )
+        }
+
+        (Method::Get, "/api/access/info") => {
+            sync_access_from_cloud(state, &tok);
+            let rel = params.get("path").cloned().unwrap_or_default();
+            let is_admin = is_user_admin(state, &tok);
+            let info = state.access.get_info(&rel, &user.id, is_admin);
+            json_response(200, &json!({ "info": info, "is_admin": is_admin }))
+        }
+
+        (Method::Post, "/api/access/set") => match read_json_body::<AccessSetReq>(&mut req) {
+            Ok(body) => {
+                if !is_user_admin(state, &tok) {
+                    err_response(403, "Only an Admin can change folder or file access permissions.")
+                } else {
+                    let pw = if body.password.trim().is_empty() {
+                        None
+                    } else {
+                        Some(body.password)
+                    };
+                    state.access.set_rule(
+                        &body.path,
+                        body.allowed_users,
+                        pw,
+                        body.clear_password,
+                        &user.username,
+                    );
+                    if let Some(ref sb) = state.supabase {
+                        let bytes = state.access.export_json_bytes();
+                        if let Err(e) = sb.upload_access_rules_json(&tok, &bytes) {
+                            logger::log("ACCESS", &format!("Cloud sync access_rules warning: {e}"));
+                        }
+                    }
+                    let info = state.access.get_info(&body.path, &user.id, true);
+                    json_response(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "info": info,
+                            "message": "Access permissions updated successfully."
+                        }),
+                    )
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Post, "/api/access/check") => match read_json_body::<AccessCheckReq>(&mut req) {
+            Ok(body) => {
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                let chk = state.access.check_access(
+                    &body.path,
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    is_admin,
+                );
+                json_response(200, &chk)
+            }
+            Err(e) => err_response(400, e),
+        },
+
+        (Method::Post, "/api/access/unlock") => match read_json_body::<AccessUnlockReq>(&mut req) {
+            Ok(body) => {
+                sync_access_from_cloud(state, &tok);
+                match state
+                    .access
+                    .unlock_with_password(&body.path, &user.id, &body.password)
+                {
+                    Ok(_) => json_response(200, &json!({ "ok": true })),
+                    Err(e) => err_response(403, e),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+
         (Method::Get, "/api/folder-files") => {
             let folder_rel = params.get("path").cloned().unwrap_or_default();
+            if !folder_rel.trim().is_empty() {
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                let chk = state.access.check_access(
+                    &folder_rel,
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    is_admin,
+                );
+                if !chk.allowed {
+                    let _ = req.respond(err_access_denied(&chk.reason, chk.requires_password));
+                    return;
+                }
+            }
             let res = match state.supabase {
                 Some(ref sb) => sb.list_folder_contents(&tok, &folder_rel),
                 None => list_folder_contents(&state.data_dir, &folder_rel).map(|mut contents| {
@@ -730,6 +887,21 @@ fn handle_request(state: &AppState, mut req: Request) {
 
         (Method::Get, "/api/metadata") => {
             let rel = params.get("path").cloned().unwrap_or_default();
+            if !rel.trim().is_empty() {
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                let chk = state.access.check_access(
+                    &rel,
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    is_admin,
+                );
+                if !chk.allowed {
+                    let _ = req.respond(err_access_denied(&chk.reason, chk.requires_password));
+                    return;
+                }
+            }
             let res = match state.supabase {
                 Some(ref sb) => sb.get_metadata(&tok, &rel),
                 None => get_metadata(&state.data_dir, &rel).map(|mut meta| {
@@ -1423,6 +1595,19 @@ fn handle_request(state: &AppState, mut req: Request) {
 
         (Method::Post, "/api/download") => match read_json_body::<DownloadReq>(&mut req) {
             Ok(body) => {
+                sync_access_from_cloud(state, &tok);
+                let is_admin = is_user_admin(state, &tok);
+                let chk = state.access.check_access(
+                    &body.path,
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    is_admin,
+                );
+                if !chk.allowed {
+                    let _ = req.respond(err_access_denied(&chk.reason, chk.requires_password));
+                    return;
+                }
                 let meta_res = match state.supabase {
                     Some(ref sb) => sb.get_metadata(&tok, &body.path),
                     None => get_metadata(&state.data_dir, &body.path),

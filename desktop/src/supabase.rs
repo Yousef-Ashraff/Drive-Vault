@@ -28,7 +28,8 @@ pub const FOLDER_MARKER_NAME: &str = ".dvfolder";
 pub const CANCELLED_ERR: &str = "__DV_CANCELLED__";
 
 fn is_folder_marker(r: &SbFileRow) -> bool {
-    r.storage_key == "marker" && r.name == FOLDER_MARKER_NAME
+    (r.storage_key == "marker" || r.storage_key.starts_with("marker:"))
+        && r.name == FOLDER_MARKER_NAME
 }
 
 fn split_folder_rel(folder_path: &str) -> (String, String) {
@@ -2246,6 +2247,47 @@ impl SupabaseBackend {
             .map_err(|e| format!("Invalid response removing member: {e}"))
     }
 
+    /// Upload shared access-control JSON into Supabase Storage so all clients see the same rules.
+    pub fn upload_access_rules_json(&self, token: &str, json_bytes: &[u8]) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/storage/v1/object/{}/_dv_system/access_rules.json",
+                self.config.url, self.config.bucket
+            ))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("x-upsert", "true")
+            .body(json_bytes.to_vec())
+            .send()
+            .map_err(|e| format!("Network error saving access rules: {e}"))?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let text = resp.text().unwrap_or_default();
+            return Err(parse_supabase_error(&text, status));
+        }
+        Ok(())
+    }
+
+    /// Download shared access-control JSON from Supabase Storage (if present).
+    pub fn download_access_rules_json(&self, token: &str) -> Option<String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/storage/v1/object/{}/_dv_system/access_rules.json",
+                self.config.url, self.config.bucket
+            ))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.text().ok()
+    }
+
     // ---------- Public Drive API ----------
     pub fn list_root_folders(&self, token: &str) -> Result<Vec<FolderItem>, String> {
         let folders = self.fetch_all_folders(token)?;
@@ -2446,7 +2488,7 @@ impl SupabaseBackend {
                 "name": FOLDER_MARKER_NAME,
                 "relative_in_folder": marker_rel,
                 "normalized_name": normalize_text(FOLDER_MARKER_NAME),
-                "storage_key": "marker",
+                "storage_key": format!("marker:{marker_id}"),
                 "extension": "",
                 "size_bytes": 0,
                 "sha256": "",
@@ -4122,7 +4164,7 @@ impl SupabaseBackend {
                         "name": FOLDER_MARKER_NAME,
                         "relative_in_folder": marker_rel,
                         "normalized_name": normalize_text(FOLDER_MARKER_NAME),
-                        "storage_key": "marker",
+                        "storage_key": format!("marker:{mid}"),
                         "extension": "",
                         "size_bytes": 0,
                         "sha256": "",

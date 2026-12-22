@@ -1782,6 +1782,7 @@
     adminMemberFilter: "",
     adminStorage: { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
     logFile: "",
+    accessRules: {},
   };
 
   function persistSession() {
@@ -2994,12 +2995,206 @@
     } catch {}
   }
 
+  function getAccessBadgeHtml(relPath) {
+    const k = String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+    const entry = state.accessRules && state.accessRules[k];
+    if (!entry) return "";
+    const [restricted, hasPw] = entry;
+    if (!restricted && !hasPw) return "";
+    const parts = [];
+    if (hasPw) parts.push("🔒 Password");
+    if (restricted) parts.push("👤 Restricted");
+    return `<span style="display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:#fef3c7;color:#92400e;border:1px solid #fde68a;margin-left:6px;white-space:nowrap">${parts.join(" · ")}</span>`;
+  }
+
+  async function loadAccessSummary() {
+    if (!state.token) return;
+    try {
+      const data = await api("/api/access/summary");
+      state.accessRules = data.rules || {};
+      if (typeof data.is_admin === "boolean") {
+        state.adminStorage.is_admin = data.is_admin;
+      }
+    } catch {}
+  }
+
+  async function ensureAccessThen(relPath, displayName, onAllowed) {
+    try {
+      const chk = await api("/api/access/check", {
+        method: "POST",
+        body: JSON.stringify({ path: relPath }),
+      });
+      if (chk && chk.allowed) {
+        onAllowed();
+        return;
+      }
+      if (chk && chk.requires_password) {
+        openModal({
+          title: "Password Required",
+          bodyHtml: `
+            <div class="alert-box alert-warn">
+              <strong dir="auto">${esc(displayName || relPath)}</strong> is protected by a password.
+            </div>
+            <div class="form-group">
+              <label for="unlock-pw-input">Enter Password</label>
+              <input id="unlock-pw-input" type="password" placeholder="Password..." />
+            </div>
+            <div id="unlock-pw-err" class="alert-box alert-danger hidden"></div>
+          `,
+          buttons: [
+            { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+            {
+              label: "Unlock",
+              cls: "btn-primary",
+              onClick: async (btn) => {
+                const pw = ($("unlock-pw-input").value || "").trim();
+                const errEl = $("unlock-pw-err");
+                errEl.classList.add("hidden");
+                if (!pw) {
+                  errEl.textContent = "Please enter the password.";
+                  errEl.classList.remove("hidden");
+                  return;
+                }
+                btn.disabled = true;
+                try {
+                  await api("/api/access/unlock", {
+                    method: "POST",
+                    body: JSON.stringify({ path: relPath, password: pw }),
+                  });
+                  closeModal();
+                  onAllowed();
+                } catch (err) {
+                  errEl.textContent = err.message;
+                  errEl.classList.remove("hidden");
+                } finally {
+                  btn.disabled = false;
+                }
+              },
+            },
+          ],
+        });
+        setTimeout(() => {
+          const inp = $("unlock-pw-input");
+          if (inp) {
+            inp.focus();
+            inp.onkeydown = (e) => {
+              if (e.key === "Enter") {
+                const submit = $("modal-footer").querySelector(".btn-primary");
+                if (submit) submit.click();
+              }
+            };
+          }
+        }, 50);
+        return;
+      }
+      openModal({
+        title: "Access Denied",
+        bodyHtml: `
+          <div class="alert-box alert-danger">
+            ${esc((chk && chk.reason) || "You do not have permission to open or download this item.")}
+          </div>
+        `,
+        buttons: [{ label: "OK", cls: "btn-primary", onClick: closeModal }],
+      });
+    } catch (err) {
+      showErrorModal("Access Check Error", err.message);
+    }
+  }
+
+  async function openAccessModal(relPath, displayName) {
+    try {
+      const [infoRes, membersRes] = await Promise.all([
+        api(`/api/access/info?path=${encodeURIComponent(relPath)}`),
+        api("/api/admin/members").catch(() => ({ members: [] })),
+      ]);
+      const info = infoRes.info || { allowed_users: [], has_password: false };
+      const allowedSet = new Set((info.allowed_users || []).map((u) => String(u).toLowerCase()));
+      const members = membersRes.members || [];
+
+      const membersHtml = members.length
+        ? members.map((m) => {
+            const uname = String(m.username || "").toLowerCase();
+            const checked = allowedSet.has(uname) || allowedSet.has(String(m.email || "").toLowerCase());
+            return `
+              <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:pointer">
+                <input type="checkbox" class="acl-user-cb" value="${esc(uname)}" ${checked ? "checked" : ""} />
+                <span style="font-weight:600">${esc(m.username)}</span>
+                <span style="font-size:12px;color:var(--text-muted)">${esc(m.email || "")}${m.is_admin ? " · Admin" : ""}</span>
+              </label>
+            `;
+          }).join("")
+        : `<p style="font-size:13px;color:var(--text-muted)">No members list available in Local mode.</p>`;
+
+      openModal({
+        title: `Access & Password — ${displayName}`,
+        bodyHtml: `
+          <div style="margin-bottom:14px">
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px">Who can open or download?</div>
+            <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px">
+              Check specific users below. Leave all unchecked to allow <strong>everyone</strong>. Admins always have access.
+            </p>
+            <div style="max-height:170px;overflow:auto">${membersHtml}</div>
+          </div>
+          <div class="form-group">
+            <label for="acl-password-input">
+              Folder / File Password ${info.has_password ? '<span style="color:#b45309;font-size:12px">(currently protected)</span>' : '<span style="color:var(--text-muted);font-size:12px">(optional)</span>'}
+            </label>
+            <input id="acl-password-input" type="password" placeholder="${info.has_password ? "Leave blank to keep current password, or type a new one" : "Set a password to require before opening/downloading"}" />
+          </div>
+          ${info.has_password ? `
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--danger);cursor:pointer;margin-bottom:8px">
+              <input id="acl-clear-pw" type="checkbox" /> Remove password protection
+            </label>
+          ` : ""}
+          <div id="acl-err" class="alert-box alert-danger hidden"></div>
+        `,
+        buttons: [
+          { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
+          {
+            label: "Save Access",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              const errEl = $("acl-err");
+              errEl.classList.add("hidden");
+              try {
+                const selectedUsers = Array.from(document.querySelectorAll(".acl-user-cb:checked")).map((el) => el.value);
+                const pw = ($("acl-password-input").value || "").trim();
+                const clearPw = Boolean($("acl-clear-pw") && $("acl-clear-pw").checked);
+                const res = await api("/api/access/set", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    path: relPath,
+                    allowed_users: selectedUsers,
+                    password: pw,
+                    clear_password: clearPw,
+                  }),
+                });
+                closeModal();
+                showToast(res.message || "Access permissions saved.", "success");
+                await loadCurrentView();
+              } catch (err) {
+                errEl.textContent = err.message;
+                errEl.classList.remove("hidden");
+              } finally {
+                btn.disabled = false;
+              }
+            },
+          },
+        ],
+      });
+    } catch (err) {
+      showErrorModal("Access Control Error", err.message);
+    }
+  }
+
   // ---------- Navigation & Views ----------
   async function loadCurrentView() {
     persistSession();
     state.kbdIndex = -1;
     const adminNav = $("btn-admin-page");
     if (adminNav) adminNav.classList.toggle("active", state.view === "admin");
+    await loadAccessSummary();
     renderToolbar();
     if (state.view === "admin") {
       $("meta-drawer").classList.add("hidden");
@@ -3528,7 +3723,14 @@
             </svg>
           </div>
           <div class="card-actions">
-            <button class="card-info-btn" title="Metadata & Download" type="button">
+            ${state.adminStorage.is_admin ? `
+            <button class="card-info-btn card-acl-btn" title="Access & Password" type="button">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </button>` : ""}
+            <button class="card-info-btn card-meta-btn" title="Metadata & Download" type="button">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="10"></circle>
                 <line x1="12" y1="16" x2="12" y2="12"></line>
@@ -3546,7 +3748,7 @@
             </button>
           </div>
         </div>
-        <div class="folder-card-name" dir="auto">${esc(f.name)}</div>
+        <div class="folder-card-name" dir="auto">${esc(f.name)}${getAccessBadgeHtml(f.relative_path)}</div>
         ${(f.modified_by || f.uploaded_by || f.created_by)
           ? `<div class="folder-card-owner">Updated by <strong>${esc(f.modified_by || f.uploaded_by || f.created_by)}</strong></div>`
           : ""}
@@ -3563,10 +3765,19 @@
           type: "folder",
           fileCount: f.file_count,
         };
-        state.currentFolder = f.relative_path;
-        loadCurrentView();
+        ensureAccessThen(f.relative_path, f.name, () => {
+          state.currentFolder = f.relative_path;
+          loadCurrentView();
+        });
       };
-      card.querySelector(".card-info-btn:not(.card-del-btn)").onclick = (e) => {
+      const aclBtn = card.querySelector(".card-acl-btn");
+      if (aclBtn) {
+        aclBtn.onclick = (e) => {
+          e.stopPropagation();
+          openAccessModal(f.relative_path, f.name);
+        };
+      }
+      card.querySelector(".card-meta-btn").onclick = (e) => {
         e.stopPropagation();
         state.selectedItem = {
           path: f.relative_path,
@@ -3574,7 +3785,7 @@
           type: "folder",
           fileCount: f.file_count,
         };
-        openMetadata(f.relative_path);
+        ensureAccessThen(f.relative_path, f.name, () => openMetadata(f.relative_path));
       };
       card.querySelector(".card-del-btn").onclick = (e) => {
         e.stopPropagation();
@@ -3695,13 +3906,14 @@
         <td>
           <div class="file-name-cell">
             <span class="ext-badge ext-${esc(ext)}">${esc(ext)}</span>
-            <span dir="auto">${esc(file.name)}</span>
+            <span dir="auto">${esc(file.name)}${getAccessBadgeHtml(file.relative_path)}</span>
           </div>
         </td>
         <td style="color:var(--text-muted);font-size:13px">${esc(actor)}</td>
         <td>${esc(file.size_human)}</td>
         <td>${esc(file.modified_at)}</td>
         <td style="text-align:right;white-space:nowrap">
+          ${state.adminStorage.is_admin ? `<button class="btn btn-secondary btn-acl-row" type="button" style="padding:5px 10px;font-size:12.5px;margin-right:6px" title="Access & Password">🔒</button>` : ""}
           <button class="btn btn-secondary btn-dl-row" type="button" style="padding:5px 12px;font-size:12.5px">Download</button>
           <button class="btn btn-danger-outline btn-del-row" type="button" style="padding:5px 12px;font-size:12.5px;margin-left:6px">Delete</button>
         </td>
@@ -3714,13 +3926,22 @@
           type: "file",
           fileCount: 1,
         };
-        openMetadata(file.relative_path);
-        document.querySelectorAll(".file-row").forEach((r) => r.classList.remove("selected"));
-        tr.classList.add("selected");
+        ensureAccessThen(file.relative_path, file.name, () => {
+          openMetadata(file.relative_path);
+          document.querySelectorAll(".file-row").forEach((r) => r.classList.remove("selected"));
+          tr.classList.add("selected");
+        });
       };
+      const aclRowBtn = tr.querySelector(".btn-acl-row");
+      if (aclRowBtn) {
+        aclRowBtn.onclick = (e) => {
+          e.stopPropagation();
+          openAccessModal(file.relative_path, file.name);
+        };
+      }
       tr.querySelector(".btn-dl-row").onclick = (e) => {
         e.stopPropagation();
-        triggerDownload(file.relative_path, "file");
+        ensureAccessThen(file.relative_path, file.name, () => triggerDownload(file.relative_path, "file"));
       };
       tr.querySelector(".btn-del-row").onclick = (e) => {
         e.stopPropagation();
@@ -3729,7 +3950,6 @@
       tbody.appendChild(tr);
     }
 
-    panel.innerHTML = "";
     panel.appendChild(table);
   }
 

@@ -23,6 +23,8 @@ pub struct PendingUploadJob {
     pub files: Vec<PendingFileEntry>,
     pub completed_rels: Vec<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub stage_only: bool,
 }
 
 impl PendingUploadJob {
@@ -58,7 +60,7 @@ impl UploadQueueManager {
         let _g = self.lock.lock().unwrap();
         let text = fs::read_to_string(&self.path).ok()?;
         let job: PendingUploadJob = serde_json::from_str(&text).ok()?;
-        if job.remaining_files().is_empty() {
+        if !job.stage_only && job.remaining_files().is_empty() {
             let _ = fs::remove_file(&self.path);
             return None;
         }
@@ -80,6 +82,7 @@ impl UploadQueueManager {
             files,
             completed_rels: Vec::new(),
             created_at: Utc::now().to_rfc3339(),
+            stage_only: false,
         };
         let _g = self.lock.lock().unwrap();
         if let Ok(json) = serde_json::to_string(&job) {
