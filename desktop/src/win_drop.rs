@@ -34,12 +34,19 @@ mod imp {
     };
 
     use crate::logger::log;
+    use crate::win_shell;
+
+    #[derive(Debug, Clone)]
+    pub struct DropItem {
+        pub path: String,
+        pub is_dir: bool,
+    }
 
     #[derive(Debug)]
     pub enum NativeDropEvent {
-        Enter(Vec<PathBuf>),
+        Enter(Vec<DropItem>),
         Leave,
-        Drop(Vec<PathBuf>),
+        Drop(Vec<DropItem>),
     }
 
     pub type DropCallback = Rc<dyn Fn(NativeDropEvent)>;
@@ -207,7 +214,10 @@ mod imp {
             }
         }
 
-        unsafe fn extract_paths(data_obj: Option<&IDataObject>) -> Result<Vec<PathBuf>, String> {
+        unsafe fn extract_items(
+            data_obj: Option<&IDataObject>,
+            store_virtual: bool,
+        ) -> Result<Vec<DropItem>, String> {
             let Some(obj) = data_obj else {
                 return Err("Null IDataObject".into());
             };
@@ -219,31 +229,47 @@ mod imp {
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
 
-            let mut medium = obj
-                .GetData(&drop_format)
-                .map_err(|e| format!("GetData(CF_HDROP) failed: {:?} (0x{:08X})", e.message(), e.code().0 as u32))?;
-
-            let mut paths = Vec::new();
-            let hdrop = HDROP(medium.u.hGlobal.0 as _);
-            if !hdrop.0.is_null() {
-                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                for i in 0..count {
-                    let char_count = DragQueryFileW(hdrop, i, None) as usize;
-                    if char_count == 0 {
-                        continue;
+            if let Ok(mut medium) = obj.GetData(&drop_format) {
+                let mut items = Vec::new();
+                let hdrop = HDROP(medium.u.hGlobal.0 as _);
+                if !hdrop.0.is_null() {
+                    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                    for i in 0..count {
+                        let char_count = DragQueryFileW(hdrop, i, None) as usize;
+                        if char_count == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; char_count + 1];
+                        let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if copied > 0 {
+                            let os = OsString::from_wide(&buf[..copied as usize]);
+                            let pb = PathBuf::from(os);
+                            let is_dir = pb.is_dir();
+                            items.push(DropItem {
+                                path: pb.to_string_lossy().to_string(),
+                                is_dir,
+                            });
+                        }
                     }
-                    let mut buf = vec![0u16; char_count + 1];
-                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
-                    if copied > 0 {
-                        let os = OsString::from_wide(&buf[..copied as usize]);
-                        paths.push(PathBuf::from(os));
-                    }
+                }
+                // Always release STGMEDIUM (NOT DragFinish, which corrupts Explorer's HGLOBAL).
+                ReleaseStgMedium(&mut medium);
+                if !items.is_empty() {
+                    return Ok(items);
                 }
             }
 
-            // Always release STGMEDIUM (NOT DragFinish, which corrupts Explorer's HGLOBAL).
-            ReleaseStgMedium(&mut medium);
-            Ok(paths)
+            // Fallback: MTP / Android phone / virtual shell items use "Shell IDList Array".
+            match win_shell::extract_shell_idlist_items(obj, store_virtual) {
+                Ok(shell_items) => Ok(shell_items
+                    .into_iter()
+                    .map(|it| DropItem {
+                        path: it.token,
+                        is_dir: it.is_dir,
+                    })
+                    .collect()),
+                Err(e) => Err(format!("No CF_HDROP or Shell IDList Array ({e})")),
+            }
         }
 
         fn choose_effect(allowed: DROPEFFECT) -> DROPEFFECT {
@@ -271,8 +297,8 @@ mod imp {
             let mut client_pt = POINT { x: pt.x, y: pt.y };
             let _ = unsafe { ScreenToClient(self.hwnd, &mut client_pt) };
 
-            match unsafe { VaultDropTarget::extract_paths(pDataObj) } {
-                Ok(paths) if !paths.is_empty() => {
+            match unsafe { VaultDropTarget::extract_items(pDataObj, false) } {
+                Ok(items) if !items.is_empty() => {
                     let allowed = if !pdwEffect.is_null() {
                         unsafe { *pdwEffect }
                     } else {
@@ -289,14 +315,15 @@ mod imp {
                     log(
                         "DRAGDROP",
                         &format!(
-                            "DragEnter hwnd=0x{:X} count={} first='{}' effect={}",
+                            "DragEnter hwnd=0x{:X} count={} first='{}' is_dir={} effect={}",
                             self.hwnd.0 as isize,
-                            paths.len(),
-                            paths[0].display(),
+                            items.len(),
+                            items[0].path,
+                            items[0].is_dir,
                             eff.0
                         ),
                     );
-                    (self.callback)(NativeDropEvent::Enter(paths));
+                    (self.callback)(NativeDropEvent::Enter(items));
                 }
                 Ok(_) => {
                     unsafe {
@@ -306,7 +333,7 @@ mod imp {
                             *pdwEffect = DROPEFFECT_NONE;
                         }
                     }
-                    log("DRAGDROP", "DragEnter received empty CF_HDROP list");
+                    log("DRAGDROP", "DragEnter received empty drop list");
                 }
                 Err(err) => {
                     unsafe {
@@ -364,21 +391,22 @@ mod imp {
                     *pdwEffect = eff;
                 }
             }
-            match unsafe { VaultDropTarget::extract_paths(pDataObj) } {
-                Ok(paths) if !paths.is_empty() => {
+            match unsafe { VaultDropTarget::extract_items(pDataObj, true) } {
+                Ok(items) if !items.is_empty() => {
                     log(
                         "DRAGDROP",
                         &format!(
-                            "Drop hwnd=0x{:X} count={} first='{}'",
+                            "Drop hwnd=0x{:X} count={} first='{}' is_dir={}",
                             self.hwnd.0 as isize,
-                            paths.len(),
-                            paths[0].display()
+                            items.len(),
+                            items[0].path,
+                            items[0].is_dir
                         ),
                     );
-                    (self.callback)(NativeDropEvent::Drop(paths));
+                    (self.callback)(NativeDropEvent::Drop(items));
                 }
                 Ok(_) => {
-                    log("DRAGDROP", "Drop received empty CF_HDROP list");
+                    log("DRAGDROP", "Drop received empty drop list");
                     (self.callback)(NativeDropEvent::Leave);
                 }
                 Err(err) => {

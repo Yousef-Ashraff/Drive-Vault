@@ -11,6 +11,7 @@ mod storage;
 mod supabase;
 mod undo;
 mod win_drop;
+mod win_shell;
 
 use serde::Serialize;
 use std::env;
@@ -54,6 +55,7 @@ enum UserEvent {
     EnsureDropTargets(&'static str),
 }
 
+#[allow(dead_code)]
 fn classify_paths(paths: Vec<PathBuf>) -> Vec<DroppedEntry> {
     paths
         .into_iter()
@@ -120,6 +122,7 @@ fn main() {
     let _ = fs::create_dir_all(&app_data_dir);
 
     logger::init(&app_data_dir);
+    win_shell::cleanup_stale_temp_dirs();
     std::panic::set_hook(Box::new(|info| {
         logger::log("PANIC", &format!("{info}"));
     }));
@@ -189,14 +192,28 @@ fn main() {
     let mut drop_manager = {
         let drop_proxy = proxy.clone();
         let mgr = win_drop::NativeDropManager::new(window.hwnd(), move |evt| match evt {
-            win_drop::NativeDropEvent::Enter(paths) => {
-                let _ = drop_proxy.send_event(UserEvent::DragEnter(classify_paths(paths)));
+            win_drop::NativeDropEvent::Enter(items) => {
+                let entries = items
+                    .into_iter()
+                    .map(|it| DroppedEntry {
+                        path: it.path,
+                        is_dir: it.is_dir,
+                    })
+                    .collect();
+                let _ = drop_proxy.send_event(UserEvent::DragEnter(entries));
             }
             win_drop::NativeDropEvent::Leave => {
                 let _ = drop_proxy.send_event(UserEvent::DragLeave);
             }
-            win_drop::NativeDropEvent::Drop(paths) => {
-                let _ = drop_proxy.send_event(UserEvent::Drop(classify_paths(paths)));
+            win_drop::NativeDropEvent::Drop(items) => {
+                let entries = items
+                    .into_iter()
+                    .map(|it| DroppedEntry {
+                        path: it.path,
+                        is_dir: it.is_dir,
+                    })
+                    .collect();
+                let _ = drop_proxy.send_event(UserEvent::Drop(entries));
             }
         });
 

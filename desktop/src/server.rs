@@ -21,6 +21,7 @@ use crate::storage::{
 };
 use crate::supabase::SupabaseBackend;
 use crate::undo::{UndoAction, UndoManager};
+use crate::win_shell;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 
@@ -783,21 +784,24 @@ fn handle_request(state: &AppState, mut req: Request) {
         }
 
         (Method::Post, "/api/upload/folder/pick-and-inspect") => {
-            logger::log("UPLOAD", "pick-and-inspect: opening native folder picker");
+            logger::log("UPLOAD", "pick-and-inspect: opening native folder picker (local + MTP)");
             let t0 = std::time::Instant::now();
-            let picked = rfd::FileDialog::new()
-                .set_title("Select Folder to Upload")
-                .pick_folder();
+            let picked = win_shell::pick_folder_any("Select Folder to Upload", &state.progress);
             let elapsed_ms = t0.elapsed().as_millis();
             match picked {
-                None => {
+                Err(e) => {
+                    logger::log("UPLOAD", &format!("pick-and-inspect: picker ERROR {e}"));
+                    err_response(400, e)
+                }
+                Ok(None) => {
                     logger::log(
                         "UPLOAD",
                         &format!("pick-and-inspect: picker returned None after {elapsed_ms}ms"),
                     );
                     json_response(200, &json!({ "cancelled": true }))
                 }
-                Some(folder_path) => {
+                Ok(Some(picked_folder)) => {
+                    let folder_path = picked_folder.path().to_path_buf();
                     logger::log(
                         "UPLOAD",
                         &format!(
@@ -821,6 +825,9 @@ fn handle_request(state: &AppState, mut req: Request) {
                     };
                     match res {
                         Ok(inspection) => {
+                            if inspection.status == "exact_duplicate" {
+                                win_shell::cleanup_if_mtp_temp(&folder_path);
+                            }
                             logger::log(
                                 "UPLOAD",
                                 &format!(
@@ -836,6 +843,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                             )
                         }
                         Err(e) => {
+                            win_shell::cleanup_if_mtp_temp(&folder_path);
                             logger::log("UPLOAD", &format!("pick-and-inspect: ERROR {e}"));
                             err_response(400, e)
                         }
@@ -847,7 +855,19 @@ fn handle_request(state: &AppState, mut req: Request) {
         (Method::Post, "/api/upload/folder/inspect-path") => {
             match read_json_body::<InspectFolderPathReq>(&mut req) {
                 Ok(body) => {
-                    let folder_path = PathBuf::from(&body.source_path);
+                    let folder_path = if win_shell::is_mtp_token(&body.source_path) {
+                        logger::log("MTP", &format!("inspect-path: staging '{}'", body.source_path));
+                        match win_shell::stage_pending_token(&body.source_path, &state.progress) {
+                            Ok(pf) => pf.path().to_path_buf(),
+                            Err(e) => {
+                                logger::log("MTP", &format!("inspect-path staging ERROR: {e}"));
+                                let _ = req.respond(err_response(400, e));
+                                return;
+                            }
+                        }
+                    } else {
+                        PathBuf::from(&body.source_path)
+                    };
                     logger::log(
                         "UPLOAD",
                         &format!("inspect-path: '{}'", folder_path.display()),
@@ -868,6 +888,9 @@ fn handle_request(state: &AppState, mut req: Request) {
                     };
                     match res {
                         Ok(inspection) => {
+                            if inspection.status == "exact_duplicate" {
+                                win_shell::cleanup_if_mtp_temp(&folder_path);
+                            }
                             logger::log(
                                 "UPLOAD",
                                 &format!(
@@ -880,6 +903,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                             json_response(200, &json!({ "inspection": inspection }))
                         }
                         Err(e) => {
+                            win_shell::cleanup_if_mtp_temp(&folder_path);
                             logger::log("UPLOAD", &format!("inspect-path: ERROR {e}"));
                             err_response(400, e)
                         }
@@ -927,6 +951,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                             })
                         }
                     };
+                    // Always remove staged MTP temp folder after upload completes or fails
+                    win_shell::cleanup_if_mtp_temp(&src);
                     match res {
                         Ok(result) => {
                             logger::log(
@@ -1054,8 +1080,23 @@ fn handle_request(state: &AppState, mut req: Request) {
                     if body.folder_path.trim().is_empty() {
                         err_response(400, "Please open a folder first before uploading files.")
                     } else {
-                        let paths: Vec<PathBuf> =
-                            body.source_paths.into_iter().map(PathBuf::from).collect();
+                        let mut paths: Vec<PathBuf> = Vec::with_capacity(body.source_paths.len());
+                        for sp in body.source_paths {
+                            if win_shell::is_mtp_token(&sp) {
+                                match win_shell::stage_pending_token(&sp, &state.progress) {
+                                    Ok(pf) => paths.push(pf.path().to_path_buf()),
+                                    Err(e) => {
+                                        logger::log("MTP", &format!("files/upload-paths staging error: {e}"));
+                                    }
+                                }
+                            } else {
+                                paths.push(PathBuf::from(sp));
+                            }
+                        }
+                        if paths.is_empty() {
+                            let _ = req.respond(err_response(400, "No readable files were found."));
+                            return;
+                        }
                         let res = match state.supabase {
                             Some(ref sb) => sb.upload_files_to_folder(
                                 &tok,
@@ -1086,6 +1127,9 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     })
                             }
                         };
+                        for p in &paths {
+                            win_shell::cleanup_if_mtp_temp(p);
+                        }
                         match res {
                             Ok(result) => {
                                 if !result.uploaded.is_empty() {

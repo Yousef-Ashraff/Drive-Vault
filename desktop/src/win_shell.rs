@@ -1,0 +1,682 @@
+//! Windows Shell / MTP (Android phone over USB) virtual folder & file staging.
+//!
+//! Android phones exposed over MTP have no Win32 drive letter path (`SIGDN_FILESYSPATH` fails)
+//! and Explorer drag-and-drop omits `CF_HDROP`, supplying `Shell IDList Array` (CIDA) instead.
+//! This module reads those items via `IShellItem` / `IEnumShellItems` / `IStream`, stages them
+//! into a temporary directory under `%TEMP%\drive_vault_mtp_<uuid>` with live progress, and
+//! provides cleanup once the upload completes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use crate::progress::ProgressTracker;
+
+pub const MTP_TOKEN_PREFIX: &str = "mtp://";
+const TEMP_DIR_PREFIX: &str = "drive_vault_mtp_";
+
+#[derive(Debug, Clone)]
+pub struct PendingShellItem {
+    pub token: String,
+    #[allow(dead_code)]
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PickedFolder {
+    Local(PathBuf),
+    /// Staged from MTP / virtual shell into a temp folder.
+    /// `path` is the actual named subfolder inside `temp_root` (so `folder_name` is preserved).
+    StagedTemp { path: PathBuf, _temp_root: PathBuf },
+}
+
+impl PickedFolder {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Local(p) => p,
+            Self::StagedTemp { path, .. } => path,
+        }
+    }
+}
+
+struct StoredPidl {
+    /// Combined absolute ITEMIDLIST raw bytes.
+    pidl_bytes: Vec<u8>,
+    name: String,
+    is_dir: bool,
+}
+
+static PENDING_DROPS: OnceLock<Mutex<HashMap<String, StoredPidl>>> = OnceLock::new();
+
+fn pending_map() -> &'static Mutex<HashMap<String, StoredPidl>> {
+    PENDING_DROPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove a temp folder created by `stage_shell_item` if `path` belongs to `drive_vault_mtp_*`.
+pub fn cleanup_if_mtp_temp(path: &Path) {
+    let temp_base = std::env::temp_dir();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            let name_s = name.to_string_lossy();
+            if parent == temp_base && name_s.starts_with(TEMP_DIR_PREFIX) {
+                let _ = std::fs::remove_dir_all(p);
+                crate::logger::log("MTP", &format!("Cleaned up staged temp dir '{}'", p.display()));
+                return;
+            }
+        }
+        cur = p.parent();
+    }
+}
+
+/// Best-effort cleanup of stale temp folders from previous interrupted runs.
+pub fn cleanup_stale_temp_dirs() {
+    let temp_base = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&temp_base) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(2 * 3600));
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(TEMP_DIR_PREFIX) {
+            continue;
+        }
+        let is_old = match (entry.metadata().and_then(|m| m.modified()).ok(), cutoff) {
+            (Some(mod_time), Some(limit)) => mod_time < limit,
+            _ => false,
+        };
+        if is_old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub fn is_mtp_token(s: &str) -> bool {
+    s.starts_with(MTP_TOKEN_PREFIX)
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    use windows::core::{w, PWSTR};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IStream,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC,
+        TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::Win32::System::SystemServices::{SFGAO_FLAGS, SFGAO_FOLDER};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, BHID_Stream, FileOpenDialog, IEnumShellItems, IFileOpenDialog, ILCombine,
+        ILFree, IShellItem, SHCreateItemFromIDList, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        SIGDN_NORMALDISPLAY,
+    };
+
+    use crate::logger::log;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            Self { should_uninit }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn format_mb(bytes: u64) -> String {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        if mb >= 1024.0 {
+            format!("{:.2} GB", mb / 1024.0)
+        } else {
+            format!("{:.1} MB", mb)
+        }
+    }
+
+    fn sanitize_filename(name: &str) -> String {
+        let cleaned: String = name
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        let trimmed = cleaned.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
+            "item".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    unsafe fn pwstr_to_string(ptr: PWSTR) -> String {
+        if ptr.0.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *ptr.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr.0, len);
+        let s = OsString::from_wide(slice).to_string_lossy().to_string();
+        CoTaskMemFree(Some(ptr.0 as *const _));
+        s
+    }
+
+    unsafe fn get_item_display_name(item: &IShellItem) -> String {
+        if let Ok(pw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+            let s = pwstr_to_string(pw);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        String::from("Folder")
+    }
+
+    unsafe fn get_item_fs_path(item: &IShellItem) -> Option<PathBuf> {
+        let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr_to_string(pw);
+        if s.is_empty() {
+            None
+        } else {
+            let pb = PathBuf::from(s);
+            if pb.exists() {
+                Some(pb)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn is_item_folder(item: &IShellItem) -> bool {
+        let attrs = item.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0));
+        match attrs {
+            Ok(a) => (a.0 & SFGAO_FOLDER.0) != 0,
+            Err(_) => false,
+        }
+    }
+
+    /// Calculate byte length of an ITEMIDLIST (sum of `cb` fields + 2-byte terminator).
+    unsafe fn pidl_byte_len(pidl: *const ITEMIDLIST) -> usize {
+        if pidl.is_null() {
+            return 0;
+        }
+        let mut p = pidl as *const u8;
+        let mut total = 0usize;
+        loop {
+            let cb = u16::from_le_bytes([*p, *p.add(1)]) as usize;
+            total += 2;
+            if cb == 0 {
+                break;
+            }
+            if cb < 2 || total > 65536 {
+                break;
+            }
+            total += cb - 2;
+            p = p.add(cb);
+        }
+        total
+    }
+
+    fn copy_shell_stream_to_file(
+        item: &IShellItem,
+        dest_file: &Path,
+        progress: &ProgressTracker,
+        files_done: usize,
+        total_bytes: &mut u64,
+        label: &str,
+    ) -> Result<(), String> {
+        let stream: IStream = unsafe {
+            item.BindToHandler(None, &BHID_Stream)
+                .map_err(|e| format!("Cannot open stream for '{label}': {}", e.message()))?
+        };
+
+        if let Some(parent) = dest_file.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create temp folder: {e}"))?;
+        }
+
+        let mut out = File::create(dest_file)
+            .map_err(|e| format!("Failed to create temp file '{}': {e}", dest_file.display()))?;
+
+        let mut buf = vec![0u8; 256 * 1024]; // 256 KB buffer for fast USB/MTP transfer
+        let mut file_bytes = 0u64;
+        let mut last_report = std::time::Instant::now();
+
+        loop {
+            let mut read = 0u32;
+            let hr = unsafe {
+                stream.Read(
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    Some(&mut read),
+                )
+            };
+            if read > 0 {
+                out.write_all(&buf[..read as usize])
+                    .map_err(|e| format!("Failed writing temp file '{label}': {e}"))?;
+                file_bytes += read as u64;
+                *total_bytes += read as u64;
+                if last_report.elapsed().as_millis() >= 180 {
+                    progress.step(
+                        0,
+                        0,
+                        format!(
+                            "Copying from device: {label} ({}, {} total, {files_done} file(s) done)",
+                            format_mb(file_bytes),
+                            format_mb(*total_bytes)
+                        ),
+                    );
+                    last_report = std::time::Instant::now();
+                }
+            }
+            if hr.is_err() || hr == S_FALSE || read == 0 {
+                break;
+            }
+        }
+        let _ = out.flush();
+        Ok(())
+    }
+
+    fn stage_folder_recursive(
+        item: &IShellItem,
+        dest_dir: &Path,
+        progress: &ProgressTracker,
+        files_done: &mut usize,
+        total_bytes: &mut u64,
+        failed: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 16 {
+            return Ok(());
+        }
+        fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("Failed creating staging dir '{}': {e}", dest_dir.display()))?;
+
+        let enumerator: IEnumShellItems = unsafe {
+            item.BindToHandler(None, &BHID_EnumItems)
+                .map_err(|e| format!("Cannot read folder contents from device: {}", e.message()))?
+        };
+
+        loop {
+            let mut fetched = 0u32;
+            let mut arr: [Option<IShellItem>; 1] = [None];
+            let hr = unsafe { enumerator.Next(&mut arr, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(child) = arr[0].take() else {
+                break;
+            };
+            let raw_name = unsafe { get_item_display_name(&child) };
+            let safe_name = sanitize_filename(&raw_name);
+            let target = dest_dir.join(&safe_name);
+
+            if unsafe { is_item_folder(&child) } {
+                if let Err(e) = stage_folder_recursive(
+                    &child,
+                    &target,
+                    progress,
+                    files_done,
+                    total_bytes,
+                    failed,
+                    depth + 1,
+                ) {
+                    failed.push(format!("{safe_name} ({e})"));
+                    log("MTP", &format!("Subfolder '{safe_name}' error: {e}"));
+                }
+            } else {
+                // Fast-path: if child happens to have a local fs path, copy directly
+                if let Some(fs_p) = unsafe { get_item_fs_path(&child) } {
+                    match fs::copy(&fs_p, &target) {
+                        Ok(sz) => {
+                            *files_done += 1;
+                            *total_bytes += sz;
+                        }
+                        Err(e) => {
+                            failed.push(format!("{safe_name} ({e})"));
+                        }
+                    }
+                } else {
+                    match copy_shell_stream_to_file(
+                        &child,
+                        &target,
+                        progress,
+                        *files_done,
+                        total_bytes,
+                        &safe_name,
+                    ) {
+                        Ok(()) => {
+                            *files_done += 1;
+                            progress.step(
+                                0,
+                                0,
+                                format!(
+                                    "Copied from device: {} file(s) ({})",
+                                    *files_done,
+                                    format_mb(*total_bytes)
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            failed.push(format!("{safe_name} ({e})"));
+                            log("MTP", &format!("File '{safe_name}' copy error: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_shell_item(
+        item: &IShellItem,
+        progress: &ProgressTracker,
+    ) -> Result<PickedFolder, String> {
+        let name = sanitize_filename(&unsafe { get_item_display_name(item) });
+        let temp_root = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
+        let staged_path = temp_root.join(&name);
+
+        progress.start(
+            "inspect",
+            format!("Copying '{name}' from device..."),
+            0,
+        );
+        progress.step(0, 0, "Reading folder contents from device...");
+        log("MTP", &format!("Staging virtual folder '{name}' into '{}'", staged_path.display()));
+
+        let mut files_done = 0usize;
+        let mut total_bytes = 0u64;
+        let mut failed = Vec::new();
+
+        if unsafe { is_item_folder(item) } {
+            if let Err(e) = stage_folder_recursive(
+                item,
+                &staged_path,
+                progress,
+                &mut files_done,
+                &mut total_bytes,
+                &mut failed,
+                0,
+            ) {
+                let _ = fs::remove_dir_all(&temp_root);
+                return Err(e);
+            }
+        } else {
+            fs::create_dir_all(&temp_root).map_err(|e| format!("Failed creating temp dir: {e}"))?;
+            copy_shell_stream_to_file(
+                item,
+                &staged_path,
+                progress,
+                files_done,
+                &mut total_bytes,
+                &name,
+            )?;
+            files_done = 1;
+        }
+
+        log(
+            "MTP",
+            &format!(
+                "Staged '{name}': {files_done} file(s), {} total, {} failed",
+                format_mb(total_bytes),
+                failed.len()
+            ),
+        );
+
+        if files_done == 0 && !failed.is_empty() {
+            let _ = fs::remove_dir_all(&temp_root);
+            return Err(format!(
+                "Could not read files from device folder '{name}': {}",
+                failed.into_iter().take(3).collect::<Vec<_>>().join("; ")
+            ));
+        }
+
+        Ok(PickedFolder::StagedTemp {
+            path: staged_path,
+            _temp_root: temp_root,
+        })
+    }
+
+    /// Open a Windows `IFileOpenDialog` folder picker that supports BOTH local disk folders
+    /// AND MTP / Android phone virtual folders.
+    pub fn pick_folder_any(
+        title: &str,
+        progress: &ProgressTracker,
+    ) -> Result<Option<PickedFolder>, String> {
+        let _com = ComGuard::init_sta();
+
+        let dialog: IFileOpenDialog = unsafe {
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Failed to open Windows folder dialog: {}", e.message()))?
+        };
+
+        unsafe {
+            let opts = dialog.GetOptions().unwrap_or_default();
+            let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS);
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = dialog.SetTitle(PWSTR(title_w.as_ptr() as *mut _));
+        }
+
+        let show_res = unsafe { dialog.Show(HWND::default()) };
+        if let Err(e) = show_res {
+            if e.code().0 == ERROR_CANCELLED.to_hresult().0 {
+                return Ok(None);
+            }
+            return Err(format!("Folder dialog error: {} (0x{:08X})", e.message(), e.code().0 as u32));
+        }
+
+        let item: IShellItem = unsafe {
+            dialog
+                .GetResult()
+                .map_err(|e| format!("Could not read selected folder: {}", e.message()))?
+        };
+
+        if let Some(local_path) = unsafe { get_item_fs_path(&item) } {
+            log("UPLOAD", &format!("pick_folder_any: local path '{}'", local_path.display()));
+            return Ok(Some(PickedFolder::Local(local_path)));
+        }
+
+        let disp = unsafe { get_item_display_name(&item) };
+        log(
+            "MTP",
+            &format!("pick_folder_any: non-filesystem shell item '{disp}', staging via IShellItem"),
+        );
+        let staged = stage_shell_item(&item, progress)?;
+        Ok(Some(staged))
+    }
+
+    /// Inspect `IDataObject` for `Shell IDList Array` (CIDA) used by MTP / Android phone drags.
+    /// If `store` is true, raw combined PIDLs are saved in `PENDING_DROPS` and `mtp://<uuid>` tokens
+    /// are returned so `Drop` returns immediately while staging runs in the upload endpoint with live progress.
+    pub unsafe fn extract_shell_idlist_items(
+        data_obj: &IDataObject,
+        store: bool,
+    ) -> Result<Vec<PendingShellItem>, String> {
+        let cf_idlist = RegisterClipboardFormatW(w!("Shell IDList Array"));
+        if cf_idlist == 0 {
+            return Err("RegisterClipboardFormatW(Shell IDList Array) failed".into());
+        }
+
+        let fmt = FORMATETC {
+            cfFormat: cf_idlist as u16,
+            ptd: ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+
+        let mut medium = data_obj
+            .GetData(&fmt)
+            .map_err(|e| format!("GetData(Shell IDList Array) failed: {} (0x{:08X})", e.message(), e.code().0 as u32))?;
+
+        let hglobal = medium.u.hGlobal;
+        let ptr_raw = GlobalLock(hglobal) as *const u8;
+        let total_size = GlobalSize(hglobal);
+        if ptr_raw.is_null() || total_size < 8 {
+            ReleaseStgMedium(&mut medium);
+            return Err("Shell IDList Array buffer is empty".into());
+        }
+
+        let cidl = u32::from_le_bytes([*ptr_raw, *ptr_raw.add(1), *ptr_raw.add(2), *ptr_raw.add(3)]) as usize;
+        if cidl == 0 || (cidl + 2) * 4 > total_size {
+            let _ = GlobalUnlock(hglobal);
+            ReleaseStgMedium(&mut medium);
+            return Err(format!("Invalid CIDA count={cidl} size={total_size}"));
+        }
+
+        let parent_off = u32::from_le_bytes([
+            *ptr_raw.add(4),
+            *ptr_raw.add(5),
+            *ptr_raw.add(6),
+            *ptr_raw.add(7),
+        ]) as usize;
+        if parent_off >= total_size {
+            let _ = GlobalUnlock(hglobal);
+            ReleaseStgMedium(&mut medium);
+            return Err("Invalid CIDA parent offset".into());
+        }
+        let parent_pidl = ptr_raw.add(parent_off) as *const ITEMIDLIST;
+
+        let mut items = Vec::with_capacity(cidl);
+        for i in 0..cidl {
+            let off_pos = (2 + i) * 4;
+            let child_off = u32::from_le_bytes([
+                *ptr_raw.add(off_pos),
+                *ptr_raw.add(off_pos + 1),
+                *ptr_raw.add(off_pos + 2),
+                *ptr_raw.add(off_pos + 3),
+            ]) as usize;
+            if child_off >= total_size {
+                continue;
+            }
+            let child_pidl = ptr_raw.add(child_off) as *const ITEMIDLIST;
+            let full_pidl = ILCombine(Some(parent_pidl), Some(child_pidl));
+            if full_pidl.is_null() {
+                continue;
+            }
+
+            let mut name = String::from("Device Folder");
+            let mut is_dir = true;
+            if let Ok(sh_item) = SHCreateItemFromIDList::<IShellItem>(full_pidl) {
+                name = get_item_display_name(&sh_item);
+                is_dir = is_item_folder(&sh_item);
+            }
+
+            let token = if store {
+                let byte_len = pidl_byte_len(full_pidl);
+                let raw_bytes = std::slice::from_raw_parts(full_pidl as *const u8, byte_len).to_vec();
+                let id = uuid::Uuid::new_v4().to_string();
+                let tok = format!("{MTP_TOKEN_PREFIX}{id}");
+                pending_map().lock().unwrap().insert(
+                    tok.clone(),
+                    StoredPidl {
+                        pidl_bytes: raw_bytes,
+                        name: name.clone(),
+                        is_dir,
+                    },
+                );
+                tok
+            } else {
+                format!("{MTP_TOKEN_PREFIX}preview-{i}")
+            };
+
+            ILFree(Some(full_pidl));
+            items.push(PendingShellItem {
+                token,
+                name,
+                is_dir,
+            });
+        }
+
+        let _ = GlobalUnlock(hglobal);
+        ReleaseStgMedium(&mut medium);
+
+        if items.is_empty() {
+            Err("No valid items in Shell IDList Array".into())
+        } else {
+            Ok(items)
+        }
+    }
+
+    /// Consume a pending `mtp://<uuid>` drop token and stage its contents into a temp folder.
+    pub fn stage_pending_token(
+        token: &str,
+        progress: &ProgressTracker,
+    ) -> Result<PickedFolder, String> {
+        let _com = ComGuard::init_sta();
+
+        let stored = pending_map()
+            .lock()
+            .unwrap()
+            .remove(token)
+            .ok_or_else(|| "Device drop item expired. Please drag and drop it again.".to_string())?;
+
+        log(
+            "MTP",
+            &format!(
+                "stage_pending_token: name='{}' is_dir={} pidl_bytes={}",
+                stored.name,
+                stored.is_dir,
+                stored.pidl_bytes.len()
+            ),
+        );
+
+        let pidl = stored.pidl_bytes.as_ptr() as *const ITEMIDLIST;
+        let item: IShellItem = unsafe {
+            SHCreateItemFromIDList(pidl)
+                .map_err(|e| format!("Could not access '{}' on device: {}", stored.name, e.message()))?
+        };
+
+        if let Some(fs_p) = unsafe { get_item_fs_path(&item) } {
+            return Ok(PickedFolder::Local(fs_p));
+        }
+
+        stage_shell_item(&item, progress)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use imp::{extract_shell_idlist_items, pick_folder_any, stage_pending_token};
+
+#[cfg(not(target_os = "windows"))]
+pub fn pick_folder_any(
+    title: &str,
+    _progress: &ProgressTracker,
+) -> Result<Option<PickedFolder>, String> {
+    Ok(rfd::FileDialog::new()
+        .set_title(title)
+        .pick_folder()
+        .map(PickedFolder::Local))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn stage_pending_token(
+    _token: &str,
+    _progress: &ProgressTracker,
+) -> Result<PickedFolder, String> {
+    Err("Direct device staging is only supported on Windows.".into())
+}
