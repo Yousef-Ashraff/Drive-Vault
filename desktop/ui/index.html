@@ -4352,14 +4352,20 @@
     try {
       const dq = await api("/api/download/queue");
       if (!dq || !dq.has_pending) return;
+      const totalFiles = Number(dq.total_files || 0);
+      const doneFiles = dq.completed_count !== undefined
+        ? Number(dq.completed_count)
+        : Math.max(0, totalFiles - Number(dq.remaining_count || 0));
+      const dlTarget = dq.source_path || dq.target_path || "";
+      const dlDest = dq.destination_path || dq.dest_dir || "";
       openModal({
         title: "Interrupted Download Found",
         bodyHtml: `
           <div class="alert-box alert-warn">
-            Your previous download of <strong dir="auto">${esc(dq.target_path)}</strong> was interrupted (<strong>${dq.completed_count}/${dq.total_files}</strong> file(s) finished).
+            Your previous download of <strong dir="auto">${esc(dlTarget)}</strong> was interrupted (<strong>${doneFiles}/${totalFiles}</strong> file(s) finished).
           </div>
           <p style="font-size:13.5px;color:var(--text-muted)">
-            Destination: <code>${esc(dq.dest_dir)}</code><br/>
+            Destination: <code>${esc(dlDest)}</code><br/>
             Any partial <code>.part</code> files are not saved as completed videos/files. You can dismiss this notice and re-download from Drive Vault whenever ready.
           </p>
         `,
@@ -4389,11 +4395,15 @@
         await checkPendingDownloadQueue();
         return;
       }
+      const migTotal = Number(mq.total_files || 0);
+      const migDone = mq.completed_count !== undefined
+        ? Number(mq.completed_count)
+        : Math.max(0, migTotal - Number(mq.remaining_count || 0));
       openModal({
         title: "Interrupted Storage Migration Found",
         bodyHtml: `
           <div class="alert-box alert-warn">
-            The previous migration of <strong>${esc(mq.source_label)}</strong> was interrupted (<strong>${mq.completed_count}/${mq.total_files}</strong> file(s) verified &amp; moved).
+            The previous migration of <strong>${esc(mq.source_label)}</strong> was interrupted (<strong>${migDone}/${migTotal}</strong> file(s) verified &amp; moved).
           </div>
           <p style="font-size:13.5px;color:var(--text-muted)">
             Resuming will continue copying, verifying SHA-256 &amp; exact byte size, and switching the remaining files before removing the source Drive. Cancelling keeps all already-migrated files safe and leaves the source Drive connected.
