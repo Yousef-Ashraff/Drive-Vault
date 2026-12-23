@@ -14,6 +14,117 @@ use crate::progress::ProgressTracker;
 
 pub const MTP_TOKEN_PREFIX: &str = "mtp://";
 const TEMP_DIR_PREFIX: &str = "drive_vault_mtp_";
+const FALLBACK_TEMP_FOLDER: &str = ".drive_vault_temp";
+pub const STAGING_SAFETY_BUFFER_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GB safety margin
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingTier {
+    /// Whole folder fits with 1.5 GB safety buffer — unplug allowed after staging finishes.
+    Tier1WholeFolder,
+    /// Largest file fits with 1.5 GB buffer — maximized batch staging, keep phone plugged in until done.
+    Tier2MaximizedBatch,
+    /// Largest file fits without full 1.5 GB buffer — 1-by-1 low-space mode.
+    Tier3SingleFileLowSpace,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveCandidate {
+    pub letter: char,
+    pub root: PathBuf,
+    pub free_bytes: u64,
+}
+
+impl DriveCandidate {
+    pub fn usable_bytes(&self) -> u64 {
+        self.free_bytes.saturating_sub(STAGING_SAFETY_BUFFER_BYTES)
+    }
+    pub fn is_system_c(&self) -> bool {
+        self.letter.eq_ignore_ascii_case(&'C')
+    }
+    pub fn staging_base_dir(&self) -> PathBuf {
+        if self.is_system_c() {
+            std::env::temp_dir()
+        } else {
+            self.root.join(FALLBACK_TEMP_FOLDER)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StagingPlan {
+    pub tier: StagingTier,
+    pub drive_letter: char,
+    pub base_dir: PathBuf,
+    pub usable_bytes: u64,
+    pub free_bytes: u64,
+}
+
+fn fmt_gb(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// 4-tier drive selection across all writable local fixed drives:
+/// - Tier 1: C: first if `usable >= total_bytes`; else largest-free other drive fitting `total_bytes`.
+/// - Tier 2: C: first if `usable >= largest_file_bytes`; else largest-free other drive fitting `largest_file_bytes`.
+/// - Tier 3: largest-free drive where `free_bytes >= largest_file_bytes` (1-by-1 low-space mode).
+/// - Tier 4: error before starting with exact GB needed.
+pub fn select_staging_plan_from_drives(
+    drives: &[DriveCandidate],
+    total_bytes: u64,
+    largest_file_bytes: u64,
+) -> Result<StagingPlan, String> {
+    if drives.is_empty() {
+        return Err("No writable local fixed drives found for staging.".into());
+    }
+
+    // Helper: prefer C: if predicate holds, otherwise pick matching drive with MOST free space.
+    let pick = |pred: &dyn Fn(&DriveCandidate) -> bool| -> Option<&DriveCandidate> {
+        if let Some(c) = drives.iter().find(|d| d.is_system_c() && pred(d)) {
+            return Some(c);
+        }
+        drives
+            .iter()
+            .filter(|d| pred(d))
+            .max_by_key(|d| d.free_bytes)
+    };
+
+    if let Some(d) = pick(&|d| d.usable_bytes() >= total_bytes) {
+        return Ok(StagingPlan {
+            tier: StagingTier::Tier1WholeFolder,
+            drive_letter: d.letter,
+            base_dir: d.staging_base_dir(),
+            usable_bytes: d.usable_bytes(),
+            free_bytes: d.free_bytes,
+        });
+    }
+
+    if let Some(d) = pick(&|d| d.usable_bytes() >= largest_file_bytes) {
+        return Ok(StagingPlan {
+            tier: StagingTier::Tier2MaximizedBatch,
+            drive_letter: d.letter,
+            base_dir: d.staging_base_dir(),
+            usable_bytes: d.usable_bytes(),
+            free_bytes: d.free_bytes,
+        });
+    }
+
+    if let Some(d) = pick(&|d| d.free_bytes >= largest_file_bytes) {
+        return Ok(StagingPlan {
+            tier: StagingTier::Tier3SingleFileLowSpace,
+            drive_letter: d.letter,
+            base_dir: d.staging_base_dir(),
+            usable_bytes: d.usable_bytes(),
+            free_bytes: d.free_bytes,
+        });
+    }
+
+    let best_free = drives.iter().map(|d| d.free_bytes).max().unwrap_or(0);
+    Err(format!(
+        "Not enough free space on any local fixed drive to stage even the largest file (needs {}, best available free space is {}).",
+        fmt_gb(largest_file_bytes),
+        fmt_gb(best_free)
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingShellItem {
@@ -53,14 +164,21 @@ fn pending_map() -> &'static Mutex<HashMap<String, StoredPidl>> {
     PENDING_DROPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Remove a temp folder created by `stage_shell_item` if `path` belongs to `drive_vault_mtp_*`.
+/// Remove a temp folder created by `stage_shell_item` if `path` belongs to `drive_vault_mtp_*`
+/// (supports both `%TEMP%\drive_vault_mtp_*` on `C:` and `<Drive>:\.drive_vault_temp\drive_vault_mtp_*`).
 pub fn cleanup_if_mtp_temp(path: &Path) {
     let temp_base = std::env::temp_dir();
     let mut cur = Some(path);
     while let Some(p) = cur {
         if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
             let name_s = name.to_string_lossy();
-            if parent == temp_base && name_s.starts_with(TEMP_DIR_PREFIX) {
+            let parent_name = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name_s.starts_with(TEMP_DIR_PREFIX)
+                && (parent == temp_base || parent_name == FALLBACK_TEMP_FOLDER)
+            {
                 let _ = std::fs::remove_dir_all(p);
                 crate::logger::log("MTP", &format!("Cleaned up staged temp dir '{}'", p.display()));
                 return;
@@ -73,32 +191,41 @@ pub fn cleanup_if_mtp_temp(path: &Path) {
 /// Best-effort cleanup of stale temp folders from previous interrupted runs.
 /// Skips any temp folder referenced by ANY user's unfinished resume queue (`protected_sources`).
 pub fn cleanup_stale_temp_dirs(protected_sources: &[String]) {
-    let temp_base = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&temp_base) else {
-        return;
-    };
+    let mut bases = vec![std::env::temp_dir()];
+    #[cfg(target_os = "windows")]
+    for d in imp::list_fixed_drive_roots() {
+        let fb = d.join(FALLBACK_TEMP_FOLDER);
+        if fb.exists() {
+            bases.push(fb);
+        }
+    }
     let protected_lower: Vec<String> = protected_sources.iter().map(|s| s.to_lowercase()).collect();
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(2 * 3600));
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(TEMP_DIR_PREFIX) {
+    for temp_base in bases {
+        let Ok(entries) = std::fs::read_dir(&temp_base) else {
             continue;
-        }
-        let name_lower = name.to_lowercase();
-        if protected_lower.iter().any(|p| p.contains(&name_lower)) {
-            crate::logger::log(
-                "MTP",
-                &format!("Keeping staged temp dir '{}' for unfinished resume job", entry.path().display()),
-            );
-            continue;
-        }
-        let is_old = match (entry.metadata().and_then(|m| m.modified()).ok(), cutoff) {
-            (Some(mod_time), Some(limit)) => mod_time < limit,
-            _ => false,
         };
-        if is_old {
-            let _ = std::fs::remove_dir_all(entry.path());
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(TEMP_DIR_PREFIX) {
+                continue;
+            }
+            let name_lower = name.to_lowercase();
+            if protected_lower.iter().any(|p| p.contains(&name_lower)) {
+                crate::logger::log(
+                    "MTP",
+                    &format!("Keeping staged temp dir '{}' for unfinished resume job", entry.path().display()),
+                );
+                continue;
+            }
+            let is_old = match (entry.metadata().and_then(|m| m.modified()).ok(), cutoff) {
+                (Some(mod_time), Some(limit)) => mod_time < limit,
+                _ => false,
+            };
+            if is_old {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -130,9 +257,92 @@ mod imp {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, BHID_Stream, FileOpenDialog, IEnumShellItems, IFileOpenDialog, ILCombine,
-        ILFree, IShellItem, SHCreateItemFromIDList, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-        SIGDN_NORMALDISPLAY,
+        ILFree, IShellItem, SHCreateItemFromIDList, FOS_PICKFOLDERS,
+        SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
     };
+
+    const DRIVE_FIXED: u32 = 3;
+
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    pub fn list_fixed_drive_roots() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if (mask & (1 << i)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root_str = format!("{letter}:\\");
+            let root_w: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+            if dtype == DRIVE_FIXED {
+                out.push(PathBuf::from(root_str));
+            }
+        }
+        out
+    }
+
+    fn list_writable_fixed_drives() -> Vec<DriveCandidate> {
+        let mut out = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if (mask & (1 << i)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root_str = format!("{letter}:\\");
+            let root_w: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+            if dtype != DRIVE_FIXED {
+                continue;
+            }
+            let mut free_avail = 0u64;
+            let mut total_b = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    root_w.as_ptr(),
+                    &mut free_avail,
+                    &mut total_b,
+                    &mut total_free,
+                )
+            };
+            if ok == 0 {
+                continue;
+            }
+            let cand = DriveCandidate {
+                letter,
+                root: PathBuf::from(&root_str),
+                free_bytes: free_avail,
+            };
+            // Verify drive is actually writable before selecting it
+            let base = cand.staging_base_dir();
+            if fs::create_dir_all(&base).is_ok() {
+                let probe = base.join(".dv_write_probe");
+                if fs::write(&probe, b"ok").is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    out.push(cand);
+                }
+            }
+        }
+        out
+    }
+
+    unsafe fn get_item_parsing_path(item: &IShellItem) -> Option<String> {
+        let pw = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
+        let s = pwstr_to_string(pw);
+        if s.is_empty() { None } else { Some(s) }
+    }
 
     use crate::logger::log;
 
@@ -421,7 +631,13 @@ mod imp {
         progress: &ProgressTracker,
     ) -> Result<PickedFolder, String> {
         let name = sanitize_filename(&unsafe { get_item_display_name(item) });
-        let temp_root = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
+        let device_id = unsafe { get_item_parsing_path(item) }.unwrap_or_default();
+        let drives = list_writable_fixed_drives();
+        // Estimate best staging drive (fallback to D:, E:, etc. when C: is tight)
+        let plan = select_staging_plan_from_drives(&drives, 0, 0)?;
+        let temp_root = plan
+            .base_dir
+            .join(format!("{TEMP_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
         let staged_path = temp_root.join(&name);
 
         progress.start(
@@ -429,8 +645,25 @@ mod imp {
             format!("Copying '{name}' from device..."),
             0,
         );
-        progress.step(0, 0, "Reading folder contents from device...");
-        log("MTP", &format!("Staging virtual folder '{name}' into '{}'", staged_path.display()));
+        progress.step(
+            0,
+            0,
+            format!(
+                "Staging to {}:\\ ({} free) — keep device plugged in...",
+                plan.drive_letter,
+                fmt_gb(plan.free_bytes)
+            ),
+        );
+        log(
+            "MTP",
+            &format!(
+                "Staging virtual folder '{name}' (device_id='{device_id}') into '{}' [tier={:?}, drive={}:, free={}]",
+                staged_path.display(),
+                plan.tier,
+                plan.drive_letter,
+                fmt_gb(plan.free_bytes)
+            ),
+        );
 
         struct FinishGuard<'a>(&'a ProgressTracker);
         impl Drop for FinishGuard<'_> {
@@ -711,4 +944,49 @@ pub fn stage_pending_token(
     _progress: &ProgressTracker,
 ) -> Result<PickedFolder, String> {
     Err("Direct device staging is only supported on Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    fn mk_drive(letter: char, free_gb: u64) -> DriveCandidate {
+        DriveCandidate {
+            letter,
+            root: PathBuf::from(format!("{letter}:\\")),
+            free_bytes: free_gb * GB,
+        }
+    }
+
+    #[test]
+    fn four_tier_drive_selector_prefers_c_then_largest_fallback_drive() {
+        let drives = vec![mk_drive('C', 10), mk_drive('D', 50), mk_drive('E', 20)];
+
+        // Tier 1: C fits whole folder (5 GB + 1.5 GB buffer <= 10 GB) -> picks C
+        let p1 = select_staging_plan_from_drives(&drives, 5 * GB, 2 * GB).unwrap();
+        assert_eq!(p1.tier, StagingTier::Tier1WholeFolder);
+        assert_eq!(p1.drive_letter, 'C');
+
+        // Tier 1: C does NOT fit 12 GB, D & E do -> picks D (largest free space)
+        let p2 = select_staging_plan_from_drives(&drives, 12 * GB, 2 * GB).unwrap();
+        assert_eq!(p2.tier, StagingTier::Tier1WholeFolder);
+        assert_eq!(p2.drive_letter, 'D');
+
+        // Tier 2: NO drive fits 80 GB whole folder, C fits 2 GB largest file + buffer -> picks C
+        let p3 = select_staging_plan_from_drives(&drives, 80 * GB, 2 * GB).unwrap();
+        assert_eq!(p3.tier, StagingTier::Tier2MaximizedBatch);
+        assert_eq!(p3.drive_letter, 'C');
+
+        // Tier 3: Tight drives — only 1.8 GB free on C, 2.0 GB free on D, largest file is 1.9 GB
+        let tight = vec![mk_drive('C', 1), mk_drive('D', 2)];
+        let p4 = select_staging_plan_from_drives(&tight, 10 * GB, 1_900_000_000).unwrap();
+        assert_eq!(p4.tier, StagingTier::Tier3SingleFileLowSpace);
+        assert_eq!(p4.drive_letter, 'D');
+
+        // Tier 4: Nothing fits largest file -> error before starting
+        let err = select_staging_plan_from_drives(&tight, 10 * GB, 5 * GB).unwrap_err();
+        assert!(err.contains("Not enough free space"));
+    }
 }
