@@ -1335,6 +1335,52 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    if (payload.action === "trash" || payload.action === "untrash") {
+      const trashed = payload.action === "trash";
+      const items: Array<{ account_id?: string; file_id: string }> = Array.isArray(payload.items)
+        ? payload.items
+        : Array.isArray(payload.file_ids)
+          ? payload.file_ids.map((id: unknown) => ({
+              account_id: payload.account_id || "1",
+              file_id: String(id),
+            }))
+          : [];
+
+      const tokenCache = new Map<string, string>();
+      let updated = 0;
+
+      for (const item of items) {
+        const fileId = String(item.file_id || "").trim();
+        if (!fileId) continue;
+        const target = findAccount(accounts, item.account_id);
+        if (!target) continue;
+        let accessToken = tokenCache.get(target.id);
+        if (!accessToken) {
+          try {
+            accessToken = await getGoogleAccessToken(target);
+            tokenCache.set(target.id, accessToken);
+          } catch {
+            continue;
+          }
+        }
+        const patchResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+          {
+            method: "PATCH",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ trashed }),
+          },
+        );
+        if (patchResp.ok || patchResp.status === 404) {
+          updated += 1;
+        }
+      }
+      return jsonResp(200, { updated, trashed });
+    }
+
     if (payload.action === "delete") {
       const items: Array<{ account_id?: string; file_id: string }> = Array.isArray(payload.items)
         ? payload.items

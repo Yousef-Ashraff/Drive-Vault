@@ -1911,6 +1911,87 @@ impl SupabaseBackend {
         }
     }
 
+    /// Phase 1 of Soft-Delete: move Google Drive items to Trash (reversible) in batches of 10.
+    /// Returns `(cancelled, trashed_items_so_far)`.
+    fn gdrive_soft_trash_cancelable(
+        &self,
+        token: &str,
+        keys: &[String],
+        progress: &ProgressTracker,
+        label: &str,
+    ) -> (bool, Vec<Value>) {
+        let mut gdrive_items = Vec::new();
+        for k in keys {
+            if let StorageTarget::GDrive { account_id, file_id } = parse_storage_key(k) {
+                gdrive_items.push(json!({
+                    "account_id": account_id,
+                    "file_id": file_id
+                }));
+            }
+        }
+        if gdrive_items.is_empty() {
+            return (false, Vec::new());
+        }
+        let total = gdrive_items.len();
+        let mut trashed = Vec::with_capacity(total);
+        let mut done = 0usize;
+
+        for chunk in gdrive_items.chunks(10) {
+            if progress.is_cancelled() {
+                return (true, trashed);
+            }
+            progress.step(
+                done,
+                total,
+                format!("{label} ({done}/{total}) — Cancel restores everything..."),
+            );
+            let resp = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "action": "trash", "items": chunk }))
+                .send();
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    trashed.extend(chunk.iter().cloned());
+                }
+                _ => {
+                    // Older gdrive-proxy without "trash" action — stop soft-trash phase cleanly
+                    return (false, trashed);
+                }
+            }
+            done += chunk.len();
+        }
+        (progress.is_cancelled(), trashed)
+    }
+
+    /// Restore previously trashed Google Drive items (`trashed: false`) when a delete is cancelled.
+    fn gdrive_untrash_with_progress(
+        &self,
+        token: &str,
+        items: &[Value],
+        progress: &ProgressTracker,
+        label: &str,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let total = items.len();
+        let mut done = 0usize;
+        for chunk in items.chunks(10) {
+            progress.set_rollback_status(format!("{label} ({done}/{total})..."));
+            let _ = self
+                .http
+                .post(self.gdrive_proxy_url())
+                .header("apikey", &self.config.anon_key)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "action": "untrash", "items": chunk }))
+                .send();
+            done += chunk.len();
+        }
+    }
+
     fn storage_delete_keys_cancelable(
         &self,
         token: &str,
@@ -4996,29 +5077,47 @@ impl SupabaseBackend {
                 .collect();
             if !sub_rows.is_empty() {
                 let total = sub_rows.len() + 1;
-                progress.step(0, total, format!("Preparing to delete '{sub_part}' (click Cancel to keep all files)..."));
-                if progress.sleep_cancelable(2) {
-                    return Err(CANCELLED_ERR.to_string());
-                }
-                progress.step(0, total, format!("Deleting subfolder '{sub_part}'..."));
                 let keys: Vec<String> = sub_rows
                     .iter()
                     .filter(|r| !is_folder_marker(r))
                     .map(|r| r.storage_key.clone())
                     .collect();
-                if self.storage_delete_keys_cancelable(
+
+                // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
+                let (cancelled_soft, trashed_items) = self.gdrive_soft_trash_cancelable(
+                    token,
+                    &keys,
+                    progress,
+                    &format!("Trashing '{sub_part}'"),
+                );
+                if cancelled_soft {
+                    self.gdrive_untrash_with_progress(
+                        token,
+                        &trashed_items,
+                        progress,
+                        &format!("Restoring '{sub_part}'"),
+                    );
+                    return Err(CANCELLED_ERR.to_string());
+                }
+
+                // Grace window before permanent delete when no Google Drive items were trashed
+                if trashed_items.is_empty() {
+                    progress.step(0, total, format!("Preparing to delete '{sub_part}' (click Cancel to keep all files)..."));
+                    if progress.sleep_cancelable(2) {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                }
+
+                // Phase 2: Commit permanent delete
+                progress.step(0, total, format!("Permanently deleting '{sub_part}'..."));
+                self.storage_delete_keys_with_progress(
                     token,
                     &keys,
                     progress,
                     &format!("Removing files in '{sub_part}'"),
-                ) {
-                    return Err(CANCELLED_ERR.to_string());
-                }
+                );
                 let ids: Vec<String> = sub_rows.iter().map(|r| r.id.clone()).collect();
                 for chunk in ids.chunks(50) {
-                    if progress.is_cancelled() {
-                        return Err(CANCELLED_ERR.to_string());
-                    }
                     let in_list = format!("in.({})", chunk.join(","));
                     let _ = self.rest_delete(
                         token,
@@ -5055,28 +5154,45 @@ impl SupabaseBackend {
             None => {
                 let files = self.fetch_folder_files_rows(token, &folder.id)?;
                 let total = files.len() + 2;
-                progress.step(0, total, format!("Preparing to delete '{}' (click Cancel to keep all files)...", folder.name));
-                if progress.sleep_cancelable(2) {
-                    return Err(CANCELLED_ERR.to_string());
-                }
-                progress.step(0, total, "Removing files from cloud storage...");
-
                 let keys: Vec<String> = files
                     .iter()
                     .filter(|f| !is_folder_marker(f))
                     .map(|f| f.storage_key.clone())
                     .collect();
-                if self.storage_delete_keys_cancelable(
+
+                // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
+                let (cancelled_soft, trashed_items) = self.gdrive_soft_trash_cancelable(
+                    token,
+                    &keys,
+                    progress,
+                    &format!("Trashing '{}'", folder.name),
+                );
+                if cancelled_soft {
+                    self.gdrive_untrash_with_progress(
+                        token,
+                        &trashed_items,
+                        progress,
+                        &format!("Restoring '{}'", folder.name),
+                    );
+                    return Err(CANCELLED_ERR.to_string());
+                }
+
+                // Grace window before permanent delete when no Google Drive items were trashed
+                if trashed_items.is_empty() {
+                    progress.step(0, total, format!("Preparing to delete '{}' (click Cancel to keep all files)...", folder.name));
+                    if progress.sleep_cancelable(2) {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                }
+
+                // Phase 2: Commit permanent delete
+                progress.step(0, total, "Permanently removing files from cloud storage...");
+                self.storage_delete_keys_with_progress(
                     token,
                     &keys,
                     progress,
                     &format!("Deleting '{}'", folder.name),
-                ) {
-                    return Err(CANCELLED_ERR.to_string());
-                }
-                if progress.is_cancelled() {
-                    return Err(CANCELLED_ERR.to_string());
-                }
+                );
                 if self.config.storage_provider == "gdrive" {
                     self.gdrive_delete_folder(token, "*", &folder.name, false);
                 }
@@ -5084,9 +5200,6 @@ impl SupabaseBackend {
 
                 let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
                 for chunk in ids.chunks(50) {
-                    if progress.is_cancelled() {
-                        return Err(CANCELLED_ERR.to_string());
-                    }
                     let in_list = format!("in.({})", chunk.join(","));
                     let _ = self.rest_delete(
                         token,
