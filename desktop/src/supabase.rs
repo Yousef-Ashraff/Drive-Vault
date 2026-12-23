@@ -2279,6 +2279,99 @@ impl SupabaseBackend {
         }
     }
 
+    // ---------- Per-Account Cloud Notifications (_dv_system/notifications_<uid>.json) ----------
+
+    fn notifications_object_path(user_id: &str) -> String {
+        let safe: String = user_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let key = if safe.is_empty() { "default" } else { &safe };
+        format!("_dv_system/notifications_{key}.json")
+    }
+
+    pub fn list_notifications(&self, token: &str, user_id: &str) -> Vec<Value> {
+        let obj = Self::notifications_object_path(user_id);
+        let resp = self
+            .http
+            .get(format!(
+                "{}/storage/v1/object/{}/{}",
+                self.config.url, self.config.bucket, obj
+            ))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .send();
+        let Ok(r) = resp else {
+            return Vec::new();
+        };
+        if !r.status().is_success() {
+            return Vec::new();
+        }
+        r.json::<Vec<Value>>().unwrap_or_default()
+    }
+
+    fn save_notifications(&self, token: &str, user_id: &str, list: &[Value]) -> Result<(), String> {
+        let obj = Self::notifications_object_path(user_id);
+        let bytes = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+        let resp = self
+            .http
+            .post(format!(
+                "{}/storage/v1/object/{}/{}",
+                self.config.url, self.config.bucket, obj
+            ))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("x-upsert", "true")
+            .body(bytes)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Failed to save notifications (HTTP {})", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub fn append_notification(
+        &self,
+        token: &str,
+        user_id: &str,
+        category: &str, // "completed" | "failed" | "cancelled" | "info"
+        title: &str,
+        message: &str,
+    ) {
+        let mut list = self.list_notifications(token, user_id);
+        list.insert(
+            0,
+            json!({
+                "id": Uuid::new_v4().to_string(),
+                "category": category,
+                "title": title,
+                "message": message,
+                "created_at": Utc::now().to_rfc3339(),
+                "read": false
+            }),
+        );
+        if list.len() > 200 {
+            list.truncate(200);
+        }
+        let _ = self.save_notifications(token, user_id, &list);
+    }
+
+    pub fn mark_all_notifications_read(&self, token: &str, user_id: &str) -> Result<(), String> {
+        let mut list = self.list_notifications(token, user_id);
+        for item in list.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("read".to_string(), json!(true));
+            }
+        }
+        self.save_notifications(token, user_id, &list)
+    }
+
+    pub fn clear_notifications(&self, token: &str, user_id: &str) -> Result<(), String> {
+        self.save_notifications(token, user_id, &[])
+    }
+
     /// Verify exact byte size and SHA-256 (when known) before accepting any video/file transfer.
     pub fn verify_bytes_integrity(
         bytes: &[u8],
@@ -3127,6 +3220,53 @@ impl SupabaseBackend {
     }
 
     pub fn create_folder_at(
+        &self,
+        token: &str,
+        parent_path: &str,
+        folder_name: &str,
+        actor: &str,
+    ) -> Result<FolderItem, String> {
+        // Support multi-segment path creation like "test1/test2/test3" or "test1\\test2\\test3"
+        let normalized_input = folder_name.trim().replace('\\', "/");
+        let segments: Vec<&str> = normalized_input
+            .split('/')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return Err("Folder name cannot be empty.".into());
+        }
+        if segments.len() > 1 {
+            let mut cur_parent = parent_path
+                .trim()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
+            let mut last_item: Option<FolderItem> = None;
+            for (idx, seg) in segments.iter().enumerate() {
+                let clean_seg = validate_folder_name(seg)?;
+                let is_last = idx + 1 == segments.len();
+                match self.create_single_folder_at(token, &cur_parent, &clean_seg, actor) {
+                    Ok(item) => {
+                        cur_parent = item.relative_path.clone();
+                        last_item = Some(item);
+                    }
+                    Err(e) if !is_last && e.contains("already exists") => {
+                        cur_parent = if cur_parent.is_empty() {
+                            clean_seg
+                        } else {
+                            format!("{cur_parent}/{clean_seg}")
+                        };
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return last_item.ok_or_else(|| "Folder path could not be created.".into());
+        }
+        self.create_single_folder_at(token, parent_path, segments[0], actor)
+    }
+
+    fn create_single_folder_at(
         &self,
         token: &str,
         parent_path: &str,

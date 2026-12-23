@@ -449,16 +449,238 @@
     flex-shrink: 0;
   }
 
+  /* ---------- WINDOWS EXPLORER-STYLE ADDRESS BAR ---------- */
   .breadcrumbs {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
+    flex: 1;
+    position: relative;
   }
+  .win-address-bar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 3px 6px;
+    min-height: 36px;
+    min-width: 0;
+    flex: 1;
+    max-width: 780px;
+    cursor: text;
+    overflow: hidden;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .win-address-bar:hover { border-color: #c2d0e2; }
+  .win-address-bar.editing {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.16);
+  }
+  .win-addr-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    padding: 0 5px 0 3px;
+    flex-shrink: 0;
+  }
+  .win-crumb {
+    border: none;
+    background: transparent;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text);
+    cursor: pointer;
+    padding: 4px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 1;
+  }
+  .win-crumb:hover { background: var(--surface-hover); }
+  .win-crumb.current { font-weight: 700; color: var(--text); }
+  .win-crumb-sep {
+    color: var(--text-muted);
+    font-size: 12px;
+    padding: 0 1px;
+    user-select: none;
+    flex-shrink: 0;
+  }
+  .win-overflow-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 14px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .win-overflow-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .win-overflow-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 220px;
+    max-width: 380px;
+    max-height: 280px;
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-lg);
+    padding: 6px;
+    z-index: 160;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .win-overflow-item {
+    border: none;
+    background: transparent;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .win-overflow-item:hover { background: var(--surface-hover); color: var(--primary); }
+  .win-path-input {
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 13.5px;
+    color: var(--text);
+    flex: 1;
+    min-width: 120px;
+    padding: 4px 6px;
+    font-family: inherit;
+  }
+  .win-addr-copy {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+  .win-addr-copy:hover { background: var(--surface-hover); color: var(--primary); }
+
+  /* ---------- NOTIFICATION BELL & PAGE ---------- */
+  .notif-wrap { position: relative; display: inline-flex; align-items: center; }
+  .notif-btn {
+    position: relative;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .notif-btn:hover { background: var(--surface-hover); border-color: var(--border); }
+  .notif-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 99px;
+    background: var(--danger);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .notif-dropdown {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 360px;
+    max-width: 90vw;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-lg);
+    z-index: 220;
+    overflow: hidden;
+  }
+  .notif-dd-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+  .notif-dd-list {
+    max-height: 320px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .notif-item {
+    padding: 10px 14px;
+    border-bottom: 1px solid #f1f5f9;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .notif-item.unread { background: #f0f7ff; }
+  .notif-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .notif-item-msg { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+  .notif-item-time { font-size: 11px; color: var(--text-muted); }
+  .notif-dd-foot {
+    padding: 9px 14px;
+    border-top: 1px solid var(--border);
+    background: #f8fafc;
+    display: flex;
+    justify-content: center;
+  }
+  .notif-tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .notif-tab {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 99px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .notif-tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
   .crumb-btn {
     border: none;
     background: transparent;
-    font-size: 18px;
+    font-size: 15px;
     font-weight: 600;
     color: var(--text);
     cursor: pointer;
@@ -469,9 +691,9 @@
     gap: 6px;
   }
   .crumb-btn:hover { background: var(--surface-hover); }
-  .crumb-sep { color: var(--text-muted); font-size: 18px; }
+  .crumb-sep { color: var(--text-muted); font-size: 15px; }
   .crumb-current {
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 700;
     color: var(--text);
     white-space: nowrap;
@@ -479,13 +701,13 @@
     text-overflow: ellipsis;
   }
   .crumb-count {
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-muted);
     background: var(--surface);
     border: 1px solid var(--border);
-    padding: 2px 10px;
+    padding: 2px 9px;
     border-radius: 99px;
-    margin-left: 6px;
+    flex-shrink: 0;
   }
 
   .toolbar-actions {
@@ -1387,28 +1609,100 @@
   #drop-title { font-size: 22px; font-weight: 700; color: var(--text); }
   #drop-sub { font-size: 14.5px; color: var(--text-muted); max-width: 480px; }
 
-  /* ---------- FLOATING PROGRESS CARDS (MULTITASK STACK) ---------- */
-  #progress-stack {
+  /* ---------- COLLAPSIBLE TASKS DOCK (PULL-UP LIST) ---------- */
+  #tasks-dock {
     position: fixed;
-    bottom: 64px;
+    bottom: 62px;
     left: 24px;
-    width: 380px;
-    max-height: 46vh;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column-reverse;
-    gap: 10px;
     z-index: 195;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
   }
-  .progress-card {
+  #tasks-panel {
+    width: 390px;
+    max-width: calc(100vw - 48px);
+    max-height: 44vh;
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
     box-shadow: var(--shadow-lg);
-    padding: 13px 15px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
+    gap: 8px;
+  }
+  .tasks-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px 6px;
+    border-bottom: 1px solid #f1f5f9;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .tasks-pill {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 99px;
+    box-shadow: var(--shadow-md);
+    padding: 8px 14px;
+    font-size: 12.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
     gap: 9px;
+    cursor: pointer;
+  }
+  .tasks-pill:hover { background: var(--surface-hover); }
+  .tasks-pill-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid #dbeafe;
+    border-top-color: var(--primary);
+    animation: spin 0.75s linear infinite;
+    flex-shrink: 0;
+  }
+  .tasks-section-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    padding: 4px 4px 0;
+  }
+  .recent-task-row {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .recent-task-status { font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 99px; }
+  .recent-task-status.completed { background: #dcfce7; color: #166534; }
+  .recent-task-status.failed { background: #fee2e2; color: #991b1b; }
+  .recent-task-status.cancelled { background: #fef3c7; color: #92400e; }
+  #progress-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .progress-card {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
   .progress-top {
     display: flex;
@@ -1663,6 +1957,25 @@
 
     <!-- User Chip -->
     <div class="user-chip">
+      <div class="notif-wrap" id="notif-wrap">
+        <button class="notif-btn" id="btn-notif-bell" type="button" title="Notifications">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span class="notif-badge hidden" id="notif-badge">0</span>
+        </button>
+        <div class="notif-dropdown hidden" id="notif-dropdown">
+          <div class="notif-dd-head">
+            <span>Notifications (Last 7 Days)</span>
+            <button class="btn btn-ghost" id="btn-notif-read-all" type="button" style="padding:2px 8px;font-size:11.5px">Mark all read</button>
+          </div>
+          <div class="notif-dd-list" id="notif-dd-list"></div>
+          <div class="notif-dd-foot">
+            <button class="btn btn-secondary" id="btn-notif-view-all" type="button" style="padding:4px 12px;font-size:12px">View all notifications</button>
+          </div>
+        </div>
+      </div>
       <button class="btn btn-admin-nav" id="btn-admin-page" type="button" title="Members Directory">Members</button>
       <button class="btn btn-ghost" id="btn-shortcuts" type="button" title="Keyboard Shortcuts (Ctrl+/)">Shortcuts</button>
       <div class="user-avatar" id="user-avatar">U</div>
@@ -1757,7 +2070,24 @@
   <div id="drop-sub">Release to upload into Drive Vault</div>
 </div>
 
-<div id="progress-stack" class="hidden"></div>
+<div id="tasks-dock" class="hidden">
+  <div id="tasks-panel" class="hidden">
+    <div class="tasks-panel-head">
+      <span id="tasks-panel-title">Running Tasks</span>
+      <button class="btn btn-ghost" id="btn-tasks-collapse" type="button" style="padding:2px 8px;font-size:12px">&darr; Hide</button>
+    </div>
+    <div id="progress-stack"></div>
+    <div id="recent-tasks-wrap" class="hidden">
+      <div class="tasks-section-label">Recent Activity</div>
+      <div id="recent-tasks-list" style="display:flex;flex-direction:column;gap:6px;margin-top:5px"></div>
+    </div>
+  </div>
+  <button type="button" class="tasks-pill" id="btn-tasks-pill">
+    <span class="tasks-pill-spinner" id="tasks-pill-spinner"></span>
+    <span id="tasks-pill-label">Tasks (0)</span>
+    <span id="tasks-pill-chevron">&#9650;</span>
+  </button>
+</div>
 
 <div id="toast-container"></div>
 
@@ -1785,6 +2115,12 @@
     logFile: "",
     accessRules: {},
     activeTaskCount: 0,
+    tasksPanelOpen: false,
+    recentTasks: [],
+    notifications: [],
+    notifUnread: 0,
+    notifFilter: "all",
+    editingAddress: false,
   };
 
   function persistSession() {
@@ -1920,71 +2256,179 @@
     throw lastErr || new Error("Request failed");
   }
 
-  // ---------- Live Progress Stack (Multitasking) ----------
+  // ---------- Live Progress Dock (In-Place DOM Updates, Zero Spinner Lag) ----------
   let progressPollTimer = null;
   let progressRefCount = 0;
+
+  function renderRecentTasks(list) {
+    const wrap = $("recent-tasks-wrap");
+    const box = $("recent-tasks-list");
+    if (!wrap || !box) return;
+    const arr = Array.isArray(list) ? list : [];
+    state.recentTasks = arr;
+    if (!arr.length) {
+      wrap.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    wrap.classList.remove("hidden");
+    box.innerHTML = arr.slice(0, 8).map((r) => {
+      const st = esc(r.status || "completed");
+      const label = st === "failed" ? "Failed" : st === "cancelled" ? "Cancelled" : "Done";
+      return `
+        <div class="recent-task-row">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" dir="auto" title="${esc(r.message || r.title)}">${esc(r.title)}</span>
+          <span class="recent-task-status ${st}">${label}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function syncTasksDockChrome(activeCount) {
+    const dock = $("tasks-dock");
+    const panel = $("tasks-panel");
+    const pill = $("btn-tasks-pill");
+    const pillLbl = $("tasks-pill-label");
+    const pillSpin = $("tasks-pill-spinner");
+    const pillChev = $("tasks-pill-chevron");
+    const panelTitle = $("tasks-panel-title");
+    if (!dock || !panel || !pill) return;
+
+    const hasAny = activeCount > 0 || state.recentTasks.length > 0;
+    if (!hasAny) {
+      dock.classList.add("hidden");
+      return;
+    }
+    dock.classList.remove("hidden");
+    if (pillLbl) pillLbl.textContent = activeCount > 0 ? `Tasks (${activeCount})` : `Tasks (${state.recentTasks.length} recent)`;
+    if (pillSpin) pillSpin.classList.toggle("hidden", activeCount === 0);
+    if (pillChev) pillChev.innerHTML = state.tasksPanelOpen ? "&#9660;" : "&#9650;";
+    if (panelTitle) panelTitle.textContent = activeCount > 0 ? `${activeCount} Running Task(s)` : "Task Activity";
+    panel.classList.toggle("hidden", !state.tasksPanelOpen);
+
+    if (!pill.dataset.bound) {
+      pill.dataset.bound = "1";
+      pill.onclick = () => {
+        state.tasksPanelOpen = !state.tasksPanelOpen;
+        syncTasksDockChrome(state.activeTaskCount);
+      };
+      const colBtn = $("btn-tasks-collapse");
+      if (colBtn) {
+        colBtn.onclick = () => {
+          state.tasksPanelOpen = false;
+          syncTasksDockChrome(state.activeTaskCount);
+        };
+      }
+    }
+  }
 
   function renderProgressStack(tasks) {
     const stack = $("progress-stack");
     if (!stack) return;
     const list = Array.isArray(tasks) ? tasks.filter((t) => t && t.active) : [];
+    const prevCount = state.activeTaskCount;
     state.activeTaskCount = list.length;
-    if (!list.length) {
-      stack.classList.add("hidden");
-      stack.innerHTML = "";
-      return;
+
+    // Auto-open the panel when the very first task starts
+    if (prevCount === 0 && list.length > 0) {
+      state.tasksPanelOpen = true;
     }
-    stack.classList.remove("hidden");
-    const html = list.map((t) => {
-      const op = esc(t.operation || "upload");
-      const title = esc(t.title || "Working...");
-      const item = esc(t.current_item || "Please wait...");
-      const taskId = esc(t.task_id || "");
+
+    const activeIds = new Set(list.map((t) => String(t.task_id || "")));
+    // Remove DOM nodes for finished tasks
+    stack.querySelectorAll(".progress-card").forEach((el) => {
+      if (!activeIds.has(el.getAttribute("data-task-id") || "")) {
+        el.remove();
+      }
+    });
+
+    // Create or update each task card IN PLACE (preserves spinner animation smoothly!)
+    for (const t of list) {
+      const taskId = String(t.task_id || "");
+      const op = String(t.operation || "upload");
       const indet = Boolean(t.indeterminate || !t.total);
       const pct = Math.max(5, Math.min(100, Number(t.percent) || 0));
       const pctLabel = indet ? "" : `${pct}%`;
       const countLabel = indet ? "" : `${t.completed} / ${t.total}`;
-      const fillClass = indet ? "progress-fill indeterminate" : "progress-fill";
-      const fillStyle = indet ? "" : `style="width:${pct}%"`;
-      const cancelDisabled = t.cancelling ? "disabled" : "";
-      const cancelText = t.cancelling ? "Cancelling..." : "Cancel";
-      return `
-        <div class="progress-card op-${op}" data-task-id="${taskId}">
+      const cancelDisabled = Boolean(t.cancelling);
+      const cancelText = cancelDisabled ? "Cancelling..." : "Cancel";
+
+      let card = Array.from(stack.children).find((el) => el.getAttribute("data-task-id") === taskId);
+      if (!card) {
+        card = document.createElement("div");
+        card.className = `progress-card op-${op}`;
+        card.setAttribute("data-task-id", taskId);
+        card.innerHTML = `
           <div class="progress-top">
             <div class="progress-spinner"></div>
-            <div class="progress-title" dir="auto">${title}</div>
-            <div class="progress-pct">${pctLabel}</div>
-            <button type="button" class="progress-cancel-btn" data-cancel-task="${taskId}" ${cancelDisabled}>${cancelText}</button>
+            <div class="progress-title" dir="auto"></div>
+            <div class="progress-pct"></div>
+            <button type="button" class="progress-cancel-btn">Cancel</button>
           </div>
           <div class="progress-track">
-            <div class="${fillClass}" ${fillStyle}></div>
+            <div class="progress-fill"></div>
           </div>
           <div class="progress-sub">
-            <span class="progress-item" dir="auto">${item}</span>
-            <span>${countLabel}</span>
+            <span class="progress-item" dir="auto"></span>
+            <span class="progress-count"></span>
           </div>
-        </div>
-      `;
-    }).join("");
-    stack.innerHTML = html;
-    stack.querySelectorAll("[data-cancel-task]").forEach((btn) => {
-      btn.onclick = async () => {
-        const taskId = btn.getAttribute("data-cancel-task") || "";
-        btn.disabled = true;
-        btn.textContent = "Cancelling...";
-        try {
-          await fetch("/api/progress/cancel", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(taskId ? { task_id: taskId } : {}),
-          });
-        } catch {}
-      };
-    });
+        `;
+        const btn = card.querySelector(".progress-cancel-btn");
+        btn.onclick = async () => {
+          btn.disabled = true;
+          btn.textContent = "Cancelling...";
+          try {
+            await fetch("/api/progress/cancel", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(taskId ? { task_id: taskId } : {}),
+            });
+          } catch {}
+        };
+        stack.appendChild(card);
+      } else {
+        const expectedCls = `progress-card op-${op}`;
+        if (card.className !== expectedCls) card.className = expectedCls;
+      }
+
+      const titleEl = card.querySelector(".progress-title");
+      const itemEl = card.querySelector(".progress-item");
+      const pctEl = card.querySelector(".progress-pct");
+      const countEl = card.querySelector(".progress-count");
+      const fillEl = card.querySelector(".progress-fill");
+      const btn = card.querySelector(".progress-cancel-btn");
+
+      if (titleEl && titleEl.textContent !== (t.title || "Working...")) {
+        titleEl.textContent = t.title || "Working...";
+      }
+      if (itemEl && itemEl.textContent !== (t.current_item || "Please wait...")) {
+        itemEl.textContent = t.current_item || "Please wait...";
+      }
+      if (pctEl && pctEl.textContent !== pctLabel) pctEl.textContent = pctLabel;
+      if (countEl && countEl.textContent !== countLabel) countEl.textContent = countLabel;
+      if (fillEl) {
+        if (indet) {
+          if (!fillEl.classList.contains("indeterminate")) fillEl.classList.add("indeterminate");
+          fillEl.style.width = "";
+        } else {
+          if (fillEl.classList.contains("indeterminate")) fillEl.classList.remove("indeterminate");
+          fillEl.style.width = `${pct}%`;
+        }
+      }
+      if (btn) {
+        if (btn.disabled !== cancelDisabled) btn.disabled = cancelDisabled;
+        if (btn.textContent !== cancelText) btn.textContent = cancelText;
+      }
+    }
+
+    syncTasksDockChrome(list.length);
   }
 
   function renderProgressCard(p) {
     if (!p) return;
+    if (Array.isArray(p.recent_tasks)) {
+      renderRecentTasks(p.recent_tasks);
+    }
     if (Array.isArray(p.tasks) && p.tasks.length > 0) {
       renderProgressStack(p.tasks);
     } else if (p.active) {
@@ -2012,8 +2456,19 @@
 
   function ensureProgressPolling() {
     if (!progressPollTimer) {
-      progressPollTimer = setInterval(pollProgressOnce, 180);
+      progressPollTimer = setInterval(pollProgressOnce, 220);
     }
+  }
+
+  async function recordNotification(category, title, message) {
+    if (!state.token) return;
+    try {
+      await api("/api/notifications/add", {
+        method: "POST",
+        body: JSON.stringify({ category, title, message: String(message || "") }),
+      });
+      loadNotifications();
+    } catch {}
   }
 
   async function withProgress(opts, fn) {
@@ -2037,7 +2492,18 @@
     ensureProgressPolling();
 
     try {
-      return await fn();
+      const out = await fn();
+      if (out && out.cancelled) {
+        recordNotification("cancelled", title, out.message || "Operation cancelled.");
+      } else if (operation !== "inspect") {
+        recordNotification("completed", title, (out && out.message) || "Completed successfully.");
+      }
+      return out;
+    } catch (err) {
+      if (operation !== "inspect") {
+        recordNotification("failed", title, (err && err.message) || "Operation failed.");
+      }
+      throw err;
     } finally {
       progressRefCount = Math.max(0, progressRefCount - 1);
       await pollProgressOnce();
@@ -2600,6 +3066,7 @@
     loadRecentSearches();
     loadAdminStorageStatus();
     loadCurrentView();
+    loadNotifications();
     checkPendingUploadQueue();
   }
 
@@ -3413,6 +3880,144 @@
     }
   }
 
+  // ---------- Notifications (7-Day Dropdown + Full Account Page) ----------
+  async function loadNotifications() {
+    if (!state.token) return;
+    try {
+      const data = await api("/api/notifications");
+      state.notifications = Array.isArray(data.notifications) ? data.notifications : [];
+      state.notifUnread = Number(data.unread_count || 0);
+      const badge = $("notif-badge");
+      if (badge) {
+        badge.textContent = state.notifUnread > 99 ? "99+" : String(state.notifUnread);
+        badge.classList.toggle("hidden", state.notifUnread <= 0);
+      }
+      renderNotificationsDropdown();
+      if (state.view === "notifications") renderNotificationsPage();
+    } catch {}
+  }
+
+  function renderNotificationsDropdown() {
+    const listEl = $("notif-dd-list");
+    if (!listEl) return;
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const recent = state.notifications.filter((n) => {
+      const t = new Date(n.created_at || 0).getTime();
+      return !Number.isNaN(t) && t >= cutoff;
+    }).slice(0, 25);
+    if (!recent.length) {
+      listEl.innerHTML = `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:12.5px">No notifications in the last 7 days.</div>`;
+      return;
+    }
+    listEl.innerHTML = recent.map((n) => {
+      const cat = esc(n.category || "info");
+      const badge = cat === "failed" ? "Failed" : cat === "cancelled" ? "Cancelled" : cat === "completed" ? "Done" : "Info";
+      const cls = cat === "completed" ? "completed" : cat === "failed" ? "failed" : "cancelled";
+      return `
+        <div class="notif-item ${n.read ? "" : "unread"}">
+          <div class="notif-item-top">
+            <span dir="auto" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n.title)}</span>
+            <span class="recent-task-status ${cls}">${badge}</span>
+          </div>
+          ${n.message ? `<div class="notif-item-msg" dir="auto">${esc(n.message)}</div>` : ""}
+          <div class="notif-item-time">${esc(fmtAdminDate(n.created_at))}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderNotificationsPage() {
+    const panel = $("content-panel");
+    const filter = state.notifFilter || "all";
+    const filtered = state.notifications.filter((n) => {
+      if (filter === "unread") return !n.read;
+      if (filter === "completed") return n.category === "completed";
+      if (filter === "failed") return n.category === "failed";
+      return true;
+    });
+    const rowsHtml = filtered.length
+      ? filtered.map((n) => {
+          const cat = esc(n.category || "info");
+          const label = cat === "failed" ? "Failed" : cat === "cancelled" ? "Cancelled" : cat === "completed" ? "Completed" : "Info";
+          const cls = cat === "completed" ? "completed" : cat === "failed" ? "failed" : "cancelled";
+          return `
+            <div class="notif-item ${n.read ? "" : "unread"}" style="border:1px solid var(--border);border-radius:11px;margin-bottom:8px;background:${n.read ? "var(--surface)" : "#f0f7ff"}">
+              <div class="notif-item-top">
+                <span dir="auto">${esc(n.title)}</span>
+                <span class="recent-task-status ${cls}">${label}</span>
+              </div>
+              ${n.message ? `<div class="notif-item-msg" dir="auto">${esc(n.message)}</div>` : ""}
+              <div class="notif-item-time">${esc(fmtAdminDate(n.created_at))}</div>
+            </div>
+          `;
+        }).join("")
+      : `<div class="empty-state"><p>No notifications match this filter.</p></div>`;
+
+    panel.innerHTML = `
+      <div style="max-width:860px;margin:0 auto">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div class="notif-tabs" style="margin-bottom:0">
+            ${["all", "unread", "completed", "failed"].map((t) => `
+              <button class="notif-tab ${filter === t ? "active" : ""}" data-notif-tab="${t}" type="button">
+                ${t[0].toUpperCase() + t.slice(1)}
+              </button>
+            `).join("")}
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-secondary" id="btn-notif-page-read" type="button">Mark all read</button>
+            <button class="btn btn-danger-outline" id="btn-notif-page-clear" type="button">Clear all</button>
+          </div>
+        </div>
+        ${rowsHtml}
+      </div>
+    `;
+    panel.querySelectorAll("[data-notif-tab]").forEach((b) => {
+      b.onclick = () => {
+        state.notifFilter = b.getAttribute("data-notif-tab") || "all";
+        renderNotificationsPage();
+      };
+    });
+    if ($("btn-notif-page-read")) {
+      $("btn-notif-page-read").onclick = async () => {
+        await api("/api/notifications/read-all", { method: "POST" });
+        await loadNotifications();
+      };
+    }
+    if ($("btn-notif-page-clear")) {
+      $("btn-notif-page-clear").onclick = async () => {
+        await api("/api/notifications/clear", { method: "POST" });
+        await loadNotifications();
+      };
+    }
+  }
+
+  // Wire bell icon once
+  if ($("btn-notif-bell")) {
+    $("btn-notif-bell").onclick = (e) => {
+      e.stopPropagation();
+      const dd = $("notif-dropdown");
+      dd.classList.toggle("hidden");
+      if (!dd.classList.contains("hidden")) loadNotifications();
+    };
+    $("btn-notif-read-all").onclick = async (e) => {
+      e.stopPropagation();
+      await api("/api/notifications/read-all", { method: "POST" });
+      await loadNotifications();
+    };
+    $("btn-notif-view-all").onclick = (e) => {
+      e.stopPropagation();
+      $("notif-dropdown").classList.add("hidden");
+      state.view = "notifications";
+      loadCurrentView();
+    };
+    document.addEventListener("click", (e) => {
+      const wrap = $("notif-wrap");
+      if (wrap && !wrap.contains(e.target)) {
+        $("notif-dropdown").classList.add("hidden");
+      }
+    });
+  }
+
   // ---------- Navigation & Views ----------
   async function loadCurrentView() {
     persistSession();
@@ -3426,6 +4031,13 @@
       state.selectedMetaPath = null;
       await loadAdminMembers();
       loadStorageUsage();
+      return;
+    }
+    if (state.view === "notifications") {
+      $("meta-drawer").classList.add("hidden");
+      state.selectedMetaPath = null;
+      await loadNotifications();
+      renderNotificationsPage();
       return;
     }
     if (state.currentFolder === null) {
@@ -3978,10 +4590,7 @@
 
   async function softRefresh(silent = false) {
     if (!state.token) return;
-    let syncRes = null;
-    if (state.activeTaskCount === 0) {
-      syncRes = await syncFromGoogleDrive();
-    }
+    // Reload view immediately so UI stays instant
     await loadCurrentView();
     if (state.selectedMetaPath && !$("meta-drawer").classList.contains("hidden")) {
       try {
@@ -3991,14 +4600,161 @@
         state.selectedMetaPath = null;
       }
     }
-    if (!silent) {
-      if (state.activeTaskCount > 0) {
-        showToast("View refreshed (background tasks still running).", "info");
-      } else if (syncRes && ((syncRes.synced_folders || 0) > 0 || (syncRes.synced_files || 0) > 0)) {
-        showToast(syncRes.message, "success");
-      } else {
-        showToast("Refreshed & synced with Google Drive.", "info");
+    // Run Google Drive sync IN PARALLEL (never blocking Refresh or failing loudly during transfers)
+    syncFromGoogleDrive().then(async (syncRes) => {
+      if (syncRes && ((syncRes.synced_folders || 0) > 0 || (syncRes.synced_files || 0) > 0)) {
+        await loadCurrentView();
+        if (!silent) showToast(syncRes.message, "success");
+      } else if (!silent) {
+        showToast("Refreshed.", "info");
       }
+    }).catch(() => {});
+  }
+
+  function renderAddressBar(bc, badgeText) {
+    const curPath = state.currentFolder || "";
+    const parts = curPath ? curPath.split("/").filter(Boolean) : [];
+    const displayPath = parts.length ? `My Drive/${parts.join("/")}` : "My Drive";
+
+    if (state.editingAddress) {
+      bc.innerHTML = `
+        <div class="win-address-bar editing" id="win-addr-bar">
+          <span class="win-addr-icon">&#128193;</span>
+          <input id="win-path-input" class="win-path-input" type="text" dir="auto" value="${esc(displayPath)}" placeholder="My Drive/folder1/folder2" />
+          <button class="win-addr-copy" id="btn-addr-copy" type="button" title="Copy path">Copy</button>
+        </div>
+        <span class="crumb-count" id="item-count-badge">${esc(badgeText)}</span>
+      `;
+      const inp = $("win-path-input");
+      const copyBtn = $("btn-addr-copy");
+      if (copyBtn) {
+        copyBtn.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            await navigator.clipboard.writeText(displayPath);
+            showToast(`Copied path: ${displayPath}`, "info");
+          } catch {}
+        };
+      }
+      setTimeout(() => {
+        if (!inp) return;
+        inp.focus();
+        inp.select();
+        inp.onkeydown = async (e) => {
+          if (e.key === "Escape") {
+            state.editingAddress = false;
+            renderToolbar();
+            return;
+          }
+          if (e.key === "Enter") {
+            let raw = inp.value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+            if (raw.toLowerCase().startsWith("my drive/")) raw = raw.slice(9);
+            else if (raw.toLowerCase() === "my drive") raw = "";
+            state.editingAddress = false;
+            state.currentFolder = raw || null;
+            await loadCurrentView();
+          }
+        };
+        inp.onblur = () => {
+          setTimeout(() => {
+            if (state.editingAddress) {
+              state.editingAddress = false;
+              renderToolbar();
+            }
+          }, 150);
+        };
+      }, 0);
+      return;
+    }
+
+    // Collapse middle segments when path depth > 3 so it ALWAYS fits cleanly on one line
+    const maxTail = 3;
+    const hasOverflow = parts.length > maxTail;
+    const hiddenParts = hasOverflow ? parts.slice(0, parts.length - maxTail) : [];
+    const visibleParts = hasOverflow ? parts.slice(parts.length - maxTail) : parts;
+    const startIdx = hasOverflow ? parts.length - maxTail : 0;
+
+    const overflowHtml = hasOverflow
+      ? `<span class="win-crumb-sep">&rsaquo;</span><button class="win-overflow-btn" id="btn-win-overflow" type="button" title="Show full path">&hellip;</button>`
+      : "";
+
+    const segsHtml = visibleParts.map((seg, i) => {
+      const fullIdx = startIdx + i;
+      const pathUpTo = parts.slice(0, fullIdx + 1).join("/");
+      const isLast = fullIdx === parts.length - 1;
+      return `<span class="win-crumb-sep">&rsaquo;</span><button class="win-crumb ${isLast ? "current" : ""}" data-crumb="${esc(pathUpTo)}" type="button" dir="auto" title="${esc(pathUpTo)}">${esc(seg)}</button>`;
+    }).join("");
+
+    bc.innerHTML = `
+      <div class="win-address-bar" id="win-addr-bar" title="Click empty area (or Ctrl+L) to edit or copy path">
+        <span class="win-addr-icon">&#128193;</span>
+        <button class="win-crumb ${parts.length === 0 ? "current" : ""}" id="btn-win-root" type="button">My Drive</button>
+        ${overflowHtml}
+        ${segsHtml}
+        <button class="win-addr-copy" id="btn-addr-copy" type="button" title="Copy current path">&#128203;</button>
+      </div>
+      <div class="win-overflow-menu hidden" id="win-overflow-menu"></div>
+      <span class="crumb-count" id="item-count-badge">${esc(badgeText)}</span>
+    `;
+
+    $("btn-win-root").onclick = (e) => {
+      e.stopPropagation();
+      state.currentFolder = null;
+      loadCurrentView();
+    };
+    bc.querySelectorAll("[data-crumb]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        state.currentFolder = b.getAttribute("data-crumb");
+        loadCurrentView();
+      };
+    });
+    const copyBtn = $("btn-addr-copy");
+    if (copyBtn) {
+      copyBtn.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(displayPath);
+          showToast(`Copied path: ${displayPath}`, "info");
+        } catch {}
+      };
+    }
+    const bar = $("win-addr-bar");
+    if (bar) {
+      bar.onclick = (e) => {
+        if (e.target === bar || e.target.classList.contains("win-addr-icon")) {
+          state.editingAddress = true;
+          renderToolbar();
+        }
+      };
+    }
+    const ovBtn = $("btn-win-overflow");
+    const ovMenu = $("win-overflow-menu");
+    if (ovBtn && ovMenu) {
+      ovBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (!ovMenu.classList.contains("hidden")) {
+          ovMenu.classList.add("hidden");
+          return;
+        }
+        ovMenu.innerHTML = hiddenParts.map((seg, i) => {
+          const pathUpTo = parts.slice(0, i + 1).join("/");
+          return `<button class="win-overflow-item" data-ov-crumb="${esc(pathUpTo)}" type="button" dir="auto" title="${esc(pathUpTo)}">${"  ".repeat(i)}&#128193; ${esc(seg)}</button>`;
+        }).join("");
+        ovMenu.querySelectorAll("[data-ov-crumb]").forEach((item) => {
+          item.onclick = (ev) => {
+            ev.stopPropagation();
+            ovMenu.classList.add("hidden");
+            state.currentFolder = item.getAttribute("data-ov-crumb");
+            loadCurrentView();
+          };
+        });
+        ovMenu.classList.remove("hidden");
+      };
+      document.addEventListener("click", () => {
+        const m = $("win-overflow-menu");
+        if (m) m.classList.add("hidden");
+      }, { once: true });
     }
   }
 
@@ -4006,11 +4762,27 @@
     const bc = $("breadcrumbs");
     const actions = $("toolbar-actions");
 
+    if (state.view === "notifications") {
+      bc.innerHTML = `
+        <button class="crumb-btn" id="btn-notif-back" type="button">&larr; My Drive</button>
+        <span class="crumb-sep">&rsaquo;</span>
+        <span class="crumb-current">All Notifications</span>
+        <span class="crumb-count">${state.notifications.length} total</span>
+      `;
+      actions.innerHTML = `<button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh Notifications">&#x21bb;</button>`;
+      $("btn-notif-back").onclick = () => {
+        state.view = "drive";
+        loadCurrentView();
+      };
+      $("btn-refresh").onclick = () => loadNotifications();
+      return;
+    }
+
     if (state.view === "admin") {
       const isAdmin = Boolean(state.adminStorage.is_admin);
       bc.innerHTML = `
         <button class="crumb-btn" id="btn-admin-back" type="button">&larr; My Drive</button>
-        <span class="crumb-sep">/</span>
+        <span class="crumb-sep">&rsaquo;</span>
         <span class="crumb-current">${isAdmin ? "Admin Panel" : "Members"}</span>
         <span class="crumb-count" id="item-count-badge">${state.adminMembers.length} member(s)</span>
       `;
@@ -4030,10 +4802,7 @@
     }
 
     if (state.currentFolder === null) {
-      bc.innerHTML = `
-        <span class="crumb-current">My Drive</span>
-        <span class="crumb-count" id="item-count-badge">${state.folders.length} folder(s)</span>
-      `;
+      renderAddressBar(bc, `${state.folders.length} folder(s)`);
       actions.innerHTML = `
         <button class="btn btn-secondary" id="btn-create-folder" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
@@ -4050,22 +4819,11 @@
       $("btn-refresh").onclick = () => softRefresh(false);
     } else {
       const parts = state.currentFolder.split("/").filter(Boolean);
-      const crumbsHtml = parts.map((seg, i) => {
-        const pathUpTo = parts.slice(0, i + 1).join("/");
-        if (i === parts.length - 1) {
-          return `<span class="crumb-sep">/</span><span class="crumb-current" dir="auto">${esc(seg)}</span>`;
-        }
-        return `<span class="crumb-sep">/</span><button class="crumb-btn crumb-seg-btn" data-crumb="${esc(pathUpTo)}" type="button" dir="auto">${esc(seg)}</button>`;
-      }).join("");
       const subCount = (state.subfolders || []).length;
       const badgeText = subCount > 0
         ? `${subCount} folder(s) · ${state.files.length} file(s)`
         : `${state.files.length} file(s)`;
-      bc.innerHTML = `
-        <button class="crumb-btn" id="btn-back-root" type="button">&larr; My Drive</button>
-        ${crumbsHtml}
-        <span class="crumb-count" id="item-count-badge">${badgeText}</span>
-      `;
+      renderAddressBar(bc, badgeText);
       const curName = parts[parts.length - 1] || state.currentFolder;
       actions.innerHTML = `
         <button class="btn btn-secondary" id="btn-create-folder" type="button">New Folder</button>
@@ -4078,16 +4836,6 @@
         <button class="btn btn-danger-outline" id="btn-delete-current-folder" type="button" title="Delete Folder">Delete</button>
         <button class="btn btn-ghost" id="btn-refresh" type="button" title="Refresh &amp; Sync Google Drive (Ctrl+R)">&#x21bb;</button>
       `;
-      $("btn-back-root").onclick = () => {
-        state.currentFolder = null;
-        loadCurrentView();
-      };
-      bc.querySelectorAll(".crumb-seg-btn").forEach((b) => {
-        b.onclick = () => {
-          state.currentFolder = b.dataset.crumb;
-          loadCurrentView();
-        };
-      });
       $("btn-create-folder").onclick = promptCreateFolder;
       $("btn-upload-subfolder").onclick = startUploadFolder;
       $("btn-folder-meta").onclick = () => openMetadata(state.currentFolder);
@@ -4952,14 +5700,17 @@
     if (!searchWrap.contains(e.target)) closeDropdown();
   });
 
-  // ---------- Create Folder ----------
+  // ---------- Create Folder (supports nested paths like test1/test2/test3) ----------
   function promptCreateFolder() {
     openModal({
       title: "Create New Folder",
       bodyHtml: `
         <div class="form-group">
-          <label for="new-folder-name">Folder Name</label>
-          <input id="new-folder-name" type="text" dir="auto" placeholder="Enter folder name..." />
+          <label for="new-folder-name">Folder Name or Path</label>
+          <input id="new-folder-name" type="text" dir="auto" placeholder="e.g. Projects or test1/test2/test3" />
+          <div style="font-size:12px;color:var(--text-muted);margin-top:5px">
+            Tip: Use <code>/</code> or <code>\\</code> to create nested folders in one step (existing parent folders are reused).
+          </div>
         </div>
         <div id="create-folder-err" class="alert-box alert-danger hidden"></div>
       `,
@@ -5633,14 +6384,20 @@
       return;
     }
 
+    // Ctrl+L or Alt+D -> Focus/edit Windows-style address bar
+    if ((ctrl && key === "l") || (e.altKey && key === "d")) {
+      if (state.view === "drive") {
+        e.preventDefault();
+        state.editingAddress = true;
+        renderToolbar();
+      }
+      return;
+    }
+
     // Ctrl+Shift+N or Alt+N -> Create Folder
     if ((ctrl && e.shiftKey && key === "n") || (e.altKey && key === "n")) {
       e.preventDefault();
-      if (state.currentFolder === null) {
-        promptCreateFolder();
-      } else {
-        showToast("Switch to My Drive (Backspace) to create a new folder.", "info");
-      }
+      promptCreateFolder();
       return;
     }
 

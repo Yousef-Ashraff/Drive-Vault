@@ -619,9 +619,10 @@ fn handle_request(state: &AppState, mut req: Request) {
         return;
     }
 
-    // Live operation progress polling endpoint (returns active multi-task list + legacy single snapshot)
+    // Live operation progress polling endpoint (returns active multi-task list + recent history)
     if method == Method::Get && path == "/api/progress" {
         let tasks = state.tasks.active_snapshots();
+        let recent_tasks = state.tasks.recent_snapshots();
         let legacy = state.progress.snapshot();
         let primary = tasks.first().cloned().unwrap_or(legacy);
         let _ = req.respond(json_response(
@@ -637,7 +638,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                 "percent": primary.percent,
                 "indeterminate": primary.indeterminate,
                 "cancelling": primary.cancelling,
-                "tasks": tasks
+                "tasks": tasks,
+                "recent_tasks": recent_tasks
             }),
         ));
         return;
@@ -645,7 +647,11 @@ fn handle_request(state: &AppState, mut req: Request) {
 
     if method == Method::Get && path == "/api/tasks" {
         let tasks = state.tasks.active_snapshots();
-        let _ = req.respond(json_response(200, &json!({ "tasks": tasks })));
+        let recent_tasks = state.tasks.recent_snapshots();
+        let _ = req.respond(json_response(
+            200,
+            &json!({ "tasks": tasks, "recent_tasks": recent_tasks }),
+        ));
         return;
     }
 
@@ -2473,6 +2479,64 @@ fn handle_request(state: &AppState, mut req: Request) {
                 Err(e) => err_response(400, e),
             }
         }
+
+        (Method::Get, "/api/notifications") => {
+            let list = match state.supabase {
+                Some(ref sb) => sb.list_notifications(&tok, &user.id),
+                None => Vec::new(),
+            };
+            let unread_count = list
+                .iter()
+                .filter(|v| !v.get("read").and_then(|r| r.as_bool()).unwrap_or(false))
+                .count();
+            json_response(
+                200,
+                &json!({
+                    "notifications": list,
+                    "unread_count": unread_count
+                }),
+            )
+        }
+
+        (Method::Post, "/api/notifications/add") => {
+            #[derive(Deserialize)]
+            struct AddNotifReq {
+                category: Option<String>,
+                title: String,
+                message: Option<String>,
+            }
+            match read_json_body::<AddNotifReq>(&mut req) {
+                Ok(body) => {
+                    if let Some(ref sb) = state.supabase {
+                        sb.append_notification(
+                            &tok,
+                            &user.id,
+                            body.category.as_deref().unwrap_or("info"),
+                            &body.title,
+                            body.message.as_deref().unwrap_or(""),
+                        );
+                    }
+                    json_response(200, &json!({ "ok": true }))
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/notifications/read-all") => match state.supabase {
+            Some(ref sb) => match sb.mark_all_notifications_read(&tok, &user.id) {
+                Ok(()) => json_response(200, &json!({ "ok": true })),
+                Err(e) => err_response(500, e),
+            },
+            None => json_response(200, &json!({ "ok": true })),
+        },
+
+        (Method::Post, "/api/notifications/clear") => match state.supabase {
+            Some(ref sb) => match sb.clear_notifications(&tok, &user.id) {
+                Ok(()) => json_response(200, &json!({ "ok": true })),
+                Err(e) => err_response(500, e),
+            },
+            None => json_response(200, &json!({ "ok": true })),
+        },
 
         (Method::Post, "/api/sync-gdrive") => match state.supabase {
             Some(ref sb) => match sb.sync_from_gdrive(&tok) {

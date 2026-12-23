@@ -345,13 +345,33 @@ fn main() {
                 }
             },
             Event::UserEvent(UserEvent::BackgroundUploadFinished) => {
-                if hidden_for_upload {
-                    logger::log("TRAY", "Background upload finished while hidden");
+                let minimized = window.is_minimized();
+                if hidden_for_upload || minimized {
+                    let recent = state_for_loop.tasks.recent_snapshots();
+                    let (n_title, n_body) = if let Some(last) = recent.first() {
+                        let status_label = match last.status.as_str() {
+                            "failed" => "Failed",
+                            "cancelled" => "Cancelled",
+                            _ => "Complete",
+                        };
+                        (
+                            format!("Drive Vault — Task {status_label}"),
+                            if last.message.is_empty() {
+                                format!("{} ({})", last.title, status_label)
+                            } else {
+                                format!("{}: {}", last.title, last.message)
+                            },
+                        )
+                    } else {
+                        (
+                            "Drive Vault — Task Complete".to_string(),
+                            "Your background operation has finished. Click the tray icon to open."
+                                .to_string(),
+                        )
+                    };
+                    logger::log("TRAY", &format!("Background task finished: {n_title}"));
                     if let Some(ref t) = tray {
-                        t.show_balloon(
-                            "Drive Vault — Upload Complete",
-                            "Your background upload has finished. Click the tray icon to open.",
-                        );
+                        t.show_balloon(&n_title, &n_body);
                     }
                 }
             }

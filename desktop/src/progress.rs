@@ -35,6 +35,16 @@ impl Default for ProgressState {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FinishedTaskItem {
+    pub task_id: String,
+    pub operation: String,
+    pub title: String,
+    pub status: String, // "completed" | "failed" | "cancelled"
+    pub message: String,
+    pub finished_at: String,
+}
+
 pub struct ProgressTracker {
     id: String,
     state: Mutex<ProgressState>,
@@ -44,7 +54,12 @@ pub struct ProgressTracker {
 
 struct TaskManagerInner {
     tasks: Mutex<HashMap<String, Arc<ProgressTracker>>>,
+    recent: Mutex<Vec<FinishedTaskItem>>,
+    active_heavy: Mutex<usize>,
 }
+
+const MAX_CONCURRENT_HEAVY: usize = 3;
+const MAX_RECENT_TASKS: usize = 15;
 
 impl ProgressTracker {
     pub fn new() -> Self {
@@ -135,13 +150,50 @@ impl ProgressTracker {
     }
 
     pub fn finish(&self) {
+        self.finish_with_outcome("completed", "");
+    }
+
+    pub fn finish_with_outcome(&self, status: &str, message: &str) {
         self.cancelled.store(false, Ordering::SeqCst);
-        {
+        let prev = {
             let mut s = self.state.lock().unwrap();
+            let p = s.clone();
             *s = ProgressState::default();
-        }
+            p
+        };
         if let Some(ref mgr) = self.manager {
             mgr.tasks.lock().unwrap().remove(&self.id);
+            if prev.active && !prev.title.is_empty() {
+                let mut rec = mgr.recent.lock().unwrap();
+                rec.insert(
+                    0,
+                    FinishedTaskItem {
+                        task_id: self.id.clone(),
+                        operation: prev.operation,
+                        title: prev.title,
+                        status: status.to_string(),
+                        message: message.to_string(),
+                        finished_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                );
+                if rec.len() > MAX_RECENT_TASKS {
+                    rec.truncate(MAX_RECENT_TASKS);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that limits concurrent heavy transfers (max 3) to avoid bandwidth saturation / 429s.
+pub struct HeavyTransferSlot {
+    inner: Arc<TaskManagerInner>,
+}
+
+impl Drop for HeavyTransferSlot {
+    fn drop(&mut self) {
+        let mut g = self.inner.active_heavy.lock().unwrap();
+        if *g > 0 {
+            *g -= 1;
         }
     }
 }
@@ -157,8 +209,40 @@ impl TaskManager {
         Self {
             inner: Arc::new(TaskManagerInner {
                 tasks: Mutex::new(HashMap::new()),
+                recent: Mutex::new(Vec::new()),
+                active_heavy: Mutex::new(0),
             }),
         }
+    }
+
+    /// Wait (cancelably) until a heavy transfer slot is available.
+    pub fn acquire_heavy_slot(&self, tracker: &ProgressTracker) -> Option<HeavyTransferSlot> {
+        loop {
+            if tracker.is_cancelled() {
+                return None;
+            }
+            {
+                let mut g = self.inner.active_heavy.lock().unwrap();
+                if *g < MAX_CONCURRENT_HEAVY {
+                    *g += 1;
+                    return Some(HeavyTransferSlot {
+                        inner: Arc::clone(&self.inner),
+                    });
+                }
+            }
+            tracker.set_rollback_status("Queued — waiting for another transfer slot...");
+            // Restore cancelling=false while queued so Cancel stays clickable
+            {
+                let mut s = tracker.state.lock().unwrap();
+                s.cancelling = false;
+                s.indeterminate = true;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    pub fn recent_snapshots(&self) -> Vec<FinishedTaskItem> {
+        self.inner.recent.lock().unwrap().clone()
     }
 
     /// Create and register a new independent task tracker.
