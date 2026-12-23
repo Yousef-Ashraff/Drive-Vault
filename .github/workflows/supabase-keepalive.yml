@@ -1,0 +1,45 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Runs every 3 days at 12:00 UTC to keep the Supabase Free project from pausing (7-day inactivity limit)
+    - cron: "0 12 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase Auth & REST API
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Missing SUPABASE_URL or SUPABASE_ANON_KEY repository secrets."
+            exit 1
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+
+          AUTH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            "$BASE_URL/auth/v1/health")
+          echo "Auth health HTTP status: $AUTH_STATUS"
+
+          REST_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            "$BASE_URL/rest/v1/folders?select=id&limit=1")
+          echo "REST folders ping HTTP status: $REST_STATUS"
+
+          if [ "$AUTH_STATUS" -ge 500 ] || [ "$AUTH_STATUS" -eq 000 ]; then
+            echo "::error::Supabase Auth health check failed with status $AUTH_STATUS"
+            exit 1
+          fi
+          if [ "$REST_STATUS" -ge 500 ] || [ "$REST_STATUS" -eq 000 ]; then
+            echo "::error::Supabase REST ping failed with status $REST_STATUS"
+            exit 1
+          fi
+
+          echo "Supabase keep-alive ping succeeded."
