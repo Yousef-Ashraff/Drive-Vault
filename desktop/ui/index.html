@@ -1691,6 +1691,7 @@
   .recent-task-status.completed { background: #dcfce7; color: #166534; }
   .recent-task-status.failed { background: #fee2e2; color: #991b1b; }
   .recent-task-status.cancelled { background: #fef3c7; color: #92400e; }
+  .recent-task-status.paused { background: #e0f2fe; color: #075985; }
   #progress-stack {
     display: flex;
     flex-direction: column;
@@ -2132,10 +2133,13 @@
       if (state.token && state.user) {
         sessionStorage.setItem("dv_token", state.token);
         sessionStorage.setItem("dv_user", JSON.stringify(state.user));
+        const uidKey = `dv_last_folder_${state.user.id || state.user.username || "default"}`;
         if (state.currentFolder !== null) {
           sessionStorage.setItem("dv_folder", state.currentFolder);
+          localStorage.setItem(uidKey, state.currentFolder);
         } else {
           sessionStorage.removeItem("dv_folder");
+          localStorage.removeItem(uidKey);
         }
       } else {
         sessionStorage.removeItem("dv_token");
@@ -2279,7 +2283,7 @@
     box.innerHTML = arr.slice(0, 8).map((r) => {
       const st = esc(r.status || "completed");
       const tid = esc(r.task_id || "");
-      const label = st === "failed" ? "Failed" : st === "cancelled" ? "Cancelled" : "Done";
+      const label = st === "failed" ? "Failed" : st === "cancelled" ? "Cancelled" : st === "paused" ? "Paused" : "Done";
       return `
         <div class="recent-task-row" data-recent-id="${tid}">
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" dir="auto" title="${esc(r.message || r.title)}">${esc(r.title)}</span>
@@ -2297,9 +2301,11 @@
         syncTasksDockChrome(state.activeTaskCount);
         if (!state.recentTasks.length) wrap.classList.add("hidden");
         try {
+          const headers = { "Content-Type": "application/json" };
+          if (state.token) headers["X-Auth-Token"] = state.token;
           await fetch("/api/tasks/recent/dismiss", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({ task_id: tid }),
           });
         } catch {}
@@ -2315,7 +2321,9 @@
         box.innerHTML = "";
         syncTasksDockChrome(state.activeTaskCount);
         try {
-          await fetch("/api/tasks/recent/clear", { method: "POST" });
+          const headers = {};
+          if (state.token) headers["X-Auth-Token"] = state.token;
+          await fetch("/api/tasks/recent/clear", { method: "POST", headers });
         } catch {}
       };
     }
@@ -2485,11 +2493,14 @@
   }
 
   async function pollProgressOnce() {
+    if (!state.token) return;
     try {
-      const res = await fetch("/api/progress");
+      const res = await fetch("/api/progress", {
+        headers: { "X-Auth-Token": state.token },
+      });
       if (!res.ok) return;
       const p = await res.json();
-      if (p) {
+      if (p && state.token) {
         const prevActive = state.activeTaskCount;
         renderProgressCard(p);
         const nowActive = (Array.isArray(p.tasks) ? p.tasks.filter((t) => t && t.active).length : 0);
@@ -3105,10 +3116,16 @@
   function onAuthSuccess(data) {
     state.token = data.token;
     state.user = data.user;
-    state.currentFolder = null;
+    const uidKey = `dv_last_folder_${data.user.id || data.user.username || "default"}`;
+    let savedLast = null;
+    try { savedLast = localStorage.getItem(uidKey); } catch {}
+    state.currentFolder = savedLast || null;
     state.selectedMetaPath = null;
     state.selectedItem = null;
     state.kbdIndex = -1;
+    state.activeTaskCount = 0;
+    state.recentTasks = [];
+    state.tasksPanelOpen = false;
     persistSession();
     $("user-name").textContent = data.user.username;
     $("user-avatar").textContent = (data.user.username || "U")[0].toUpperCase();
@@ -3121,10 +3138,16 @@
     loadAdminStorageStatus();
     loadCurrentView();
     loadNotifications();
+    pollProgressOnce();
     checkPendingUploadQueue();
   }
 
   function doLogoutLocal() {
+    if (progressPollTimer) {
+      clearInterval(progressPollTimer);
+      progressPollTimer = null;
+    }
+    progressRefCount = 0;
     state.token = null;
     state.user = null;
     state.currentFolder = null;
@@ -3134,7 +3157,24 @@
     state.view = "drive";
     state.adminMembers = [];
     state.adminMemberFilter = "";
+    state.activeTaskCount = 0;
+    state.recentTasks = [];
+    state.tasksPanelOpen = false;
+    state.notifications = [];
+    state.notifUnread = 0;
     state.adminStorage = { is_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" };
+    const dock = $("tasks-dock");
+    if (dock) dock.classList.add("hidden");
+    const stack = $("progress-stack");
+    if (stack) stack.innerHTML = "";
+    const recentList = $("recent-tasks-list");
+    if (recentList) recentList.innerHTML = "";
+    const recentWrap = $("recent-tasks-wrap");
+    if (recentWrap) recentWrap.classList.add("hidden");
+    const notifBadge = $("notif-badge");
+    if (notifBadge) notifBadge.classList.add("hidden");
+    const notifDd = $("notif-dropdown");
+    if (notifDd) notifDd.classList.add("hidden");
     const addBtn = $("btn-admin-add-drive");
     if (addBtn) addBtn.classList.add("hidden");
     const adminNav = $("btn-admin-page");
@@ -3151,7 +3191,7 @@
   $("btn-signout").onclick = async () => {
     try { await api("/api/auth/signout", { method: "POST" }); } catch {}
     doLogoutLocal();
-    showToast("Signed out.");
+    showToast("Signed out — active tasks paused for this account.");
   };
 
   $("brand-home").onclick = () => {

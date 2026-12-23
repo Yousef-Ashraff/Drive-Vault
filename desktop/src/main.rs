@@ -160,7 +160,7 @@ fn main() {
         metadata: MetadataStore::new(&app_data_dir),
         supabase,
         progress: ProgressTracker::new(),
-        tasks: TaskManager::new(),
+        tasks: TaskManager::with_persistence_dir(&app_data_dir),
         undo: UndoManager::new(&app_data_dir),
         upload_queue,
         access: AccessControlManager::new(&app_data_dir),

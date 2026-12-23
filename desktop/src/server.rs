@@ -619,17 +619,22 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
         return;
     }
 
-    // Live operation progress polling endpoint (returns active multi-task list + recent history)
+    // Live operation progress polling endpoint (scoped per signed-in user account)
     if method == Method::Get && path == "/api/progress" {
-        let tasks = state.tasks.active_snapshots();
-        let recent_tasks = state.tasks.recent_snapshots();
-        let legacy = state.progress.snapshot();
-        let primary = tasks.first().cloned().unwrap_or(legacy);
+        let user_opt = require_auth(state, &req).ok().map(|a| a.user);
+        let (tasks, recent_tasks) = match user_opt {
+            Some(ref u) => (
+                state.tasks.active_snapshots_for_user(&u.id),
+                state.tasks.recent_snapshots_for_user(&u.id),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let primary = tasks.first().cloned().unwrap_or_default();
         let _ = req.respond(json_response(
             200,
             &json!({
                 "task_id": primary.task_id,
-                "active": primary.active || !tasks.is_empty(),
+                "active": !tasks.is_empty(),
                 "operation": primary.operation,
                 "title": primary.title,
                 "current_item": primary.current_item,
@@ -646,8 +651,14 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
     }
 
     if method == Method::Get && path == "/api/tasks" {
-        let tasks = state.tasks.active_snapshots();
-        let recent_tasks = state.tasks.recent_snapshots();
+        let user_opt = require_auth(state, &req).ok().map(|a| a.user);
+        let (tasks, recent_tasks) = match user_opt {
+            Some(ref u) => (
+                state.tasks.active_snapshots_for_user(&u.id),
+                state.tasks.recent_snapshots_for_user(&u.id),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         let _ = req.respond(json_response(
             200,
             &json!({ "tasks": tasks, "recent_tasks": recent_tasks }),
@@ -656,18 +667,26 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
     }
 
     if method == Method::Post && path == "/api/tasks/recent/dismiss" {
+        let uid = require_auth(state, &req)
+            .ok()
+            .map(|a| a.user.id)
+            .unwrap_or_default();
         let tid = read_json_body::<CancelTaskReq>(&mut req)
             .map(|b| b.task_id)
             .unwrap_or_default();
         if !tid.trim().is_empty() {
-            state.tasks.dismiss_recent(tid.trim());
+            state.tasks.dismiss_recent_for_user(&uid, tid.trim());
         }
         let _ = req.respond(json_response(200, &json!({ "ok": true })));
         return;
     }
 
     if method == Method::Post && path == "/api/tasks/recent/clear" {
-        state.tasks.clear_recent();
+        let uid = require_auth(state, &req)
+            .ok()
+            .map(|a| a.user.id)
+            .unwrap_or_default();
+        state.tasks.clear_recent_for_user(&uid);
         let _ = req.respond(json_response(200, &json!({ "ok": true })));
         return;
     }
@@ -730,6 +749,18 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
 
     if method == Method::Post && path == "/api/auth/signout" {
         if let Some(token) = get_auth_token(&req) {
+            if let Ok(active) = require_auth(state, &req) {
+                let paused = state.tasks.pause_user(&active.user.id);
+                if paused > 0 {
+                    logger::log(
+                        "AUTH",
+                        &format!(
+                            "Paused {paused} running task(s) on sign out for user_id={}",
+                            active.user.id
+                        ),
+                    );
+                }
+            }
             if let Some(ref sb) = state.supabase {
                 sb.sign_out(&token);
             } else {
@@ -1535,8 +1566,9 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
         (Method::Post, "/api/migration/queue/resume") => match state.upload_queue.load_migration_for_user(&user.id) {
             None => json_response(200, &json!({ "cancelled": true, "message": "No pending migration found." })),
             Some(job) => match state.supabase {
-                Some(ref sb) => {
-                    let task = state.tasks.spawn_task(
+                Some(ref _sb) => {
+                    let task = state.tasks.spawn_task_for_user(
+                        &user.id,
                         "migrate",
                         format!("Resuming migration of {}...", job.source_label),
                         job.files.len(),
@@ -2503,8 +2535,9 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
         (Method::Post, "/api/admin/storage/migrate-remove") => {
             match read_json_body::<MigrateRemoveGDriveReq>(&mut req) {
                 Ok(body) => match state.supabase {
-                    Some(ref sb) => {
-                        let task = state.tasks.spawn_task(
+                    Some(ref _sb) => {
+                        let task = state.tasks.spawn_task_for_user(
+                            &user.id,
                             if body.migrate { "migrate" } else { "delete" },
                             format!("Removing Google Drive #{}...", body.account_id),
                             0,
