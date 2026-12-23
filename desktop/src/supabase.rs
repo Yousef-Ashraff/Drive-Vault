@@ -2238,6 +2238,440 @@ impl SupabaseBackend {
         }
     }
 
+    pub fn get_hidden_drive_ids(&self, token: &str) -> Vec<String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/storage/v1/object/{}/_dv_system/hidden_drives.json",
+                self.config.url, self.config.bucket
+            ))
+            .header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {token}"))
+            .send();
+        let Ok(r) = resp else {
+            return Vec::new();
+        };
+        if !r.status().is_success() {
+            return Vec::new();
+        }
+        r.json::<Vec<String>>().unwrap_or_default()
+    }
+
+    pub fn add_hidden_drive_id(&self, token: &str, account_id: &str) {
+        let mut list = self.get_hidden_drive_ids(token);
+        let id = account_id.trim().to_string();
+        if !id.is_empty() && !list.iter().any(|x| x == &id) {
+            list.push(id);
+            if let Ok(bytes) = serde_json::to_vec(&list) {
+                let _ = self
+                    .http
+                    .post(format!(
+                        "{}/storage/v1/object/{}/_dv_system/hidden_drives.json",
+                        self.config.url, self.config.bucket
+                    ))
+                    .header("apikey", &self.config.anon_key)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .header("x-upsert", "true")
+                    .body(bytes)
+                    .send();
+            }
+        }
+    }
+
+    /// Verify exact byte size and SHA-256 (when known) before accepting any video/file transfer.
+    pub fn verify_bytes_integrity(
+        bytes: &[u8],
+        expected_size: u64,
+        expected_sha256: &str,
+        file_name: &str,
+    ) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        if expected_size > 0 && bytes.len() as u64 != expected_size {
+            return Err(format!(
+                "Integrity check failed for '{file_name}': expected {expected_size} bytes, got {} bytes.",
+                bytes.len()
+            ));
+        }
+        if !expected_sha256.trim().is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let actual = hex::encode(hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+                return Err(format!(
+                    "Integrity checksum mismatch for '{file_name}' (file may be incomplete or corrupted)."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan removing a Google Drive account:
+    /// - Checks total bytes used on `account_id` vs free space on all other active storages.
+    /// - Prefers migrating everything to ONE storage if one fits all; otherwise SPREADS across all with free space.
+    pub fn inspect_drive_removal(&self, token: &str, account_id: &str) -> Result<Value, String> {
+        let target_id = account_id.trim();
+        let all_files = self.fetch_all_files(token)?;
+        let drive_files: Vec<&SbFileRow> = all_files
+            .iter()
+            .filter(|f| !is_folder_marker(f))
+            .filter(|f| matches!(parse_storage_key(&f.storage_key), StorageTarget::GDrive { account_id: ref aid, .. } if aid == target_id))
+            .collect();
+
+        let used_bytes: u64 = drive_files.iter().map(|f| f.size_bytes.max(0) as u64).sum();
+        let file_count = drive_files.len();
+
+        let usage = self.get_storage_usage(token)?;
+        let src_key = format!("gdrive:{target_id}");
+        let src_label = usage
+            .storages
+            .iter()
+            .find(|s| s.id == src_key)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| format!("Google Drive #{target_id}"));
+
+        let others: Vec<&StorageBreakdown> = usage
+            .storages
+            .iter()
+            .filter(|s| s.id != src_key)
+            .collect();
+
+        let total_other_free: u64 = others
+            .iter()
+            .map(|s| s.free_bytes.saturating_sub(SAFETY_BUFFER_BYTES))
+            .sum();
+
+        if file_count == 0 {
+            return Ok(json!({
+                "account_id": target_id,
+                "label": src_label,
+                "file_count": 0,
+                "used_bytes": 0,
+                "used_human": format_size(0),
+                "total_other_free_bytes": total_other_free,
+                "total_other_free_human": format_size(total_other_free),
+                "can_migrate": true,
+                "strategy": "empty",
+                "targets": [],
+                "message": format!("{src_label} has no files and can be removed safely.")
+            }));
+        }
+
+        if total_other_free < used_bytes {
+            return Ok(json!({
+                "account_id": target_id,
+                "label": src_label,
+                "file_count": file_count,
+                "used_bytes": used_bytes,
+                "used_human": format_size(used_bytes),
+                "total_other_free_bytes": total_other_free,
+                "total_other_free_human": format_size(total_other_free),
+                "can_migrate": false,
+                "strategy": "insufficient_space",
+                "targets": [],
+                "message": format!(
+                    "WARNING: Not enough free space on other storages ({} free vs {} needed for {file_count} file(s)). Removing {src_label} will permanently remove its data from Drive Vault.",
+                    format_size(total_other_free),
+                    format_size(used_bytes)
+                )
+            }));
+        }
+
+        // Single-target migration if ONE other storage fits everything
+        if let Some(single) = others
+            .iter()
+            .find(|s| s.free_bytes.saturating_sub(SAFETY_BUFFER_BYTES) >= used_bytes)
+        {
+            return Ok(json!({
+                "account_id": target_id,
+                "label": src_label,
+                "file_count": file_count,
+                "used_bytes": used_bytes,
+                "used_human": format_size(used_bytes),
+                "total_other_free_bytes": total_other_free,
+                "total_other_free_human": format_size(total_other_free),
+                "can_migrate": true,
+                "strategy": "single",
+                "targets": [single.name],
+                "message": format!(
+                    "{src_label} has {file_count} file(s) ({}). All data will be migrated & verified onto {} before removal.",
+                    format_size(used_bytes),
+                    single.name
+                )
+            }));
+        }
+
+        // Spread across multiple storages
+        let target_names: Vec<String> = others
+            .iter()
+            .filter(|s| s.free_bytes > SAFETY_BUFFER_BYTES)
+            .map(|s| s.name.clone())
+            .collect();
+        Ok(json!({
+            "account_id": target_id,
+            "label": src_label,
+            "file_count": file_count,
+            "used_bytes": used_bytes,
+            "used_human": format_size(used_bytes),
+            "total_other_free_bytes": total_other_free,
+            "total_other_free_human": format_size(total_other_free),
+            "can_migrate": true,
+            "strategy": "spread",
+            "targets": target_names,
+            "message": format!(
+                "{src_label} has {file_count} file(s) ({}). No single storage fits everything, so files will be spread & verified across: {}.",
+                format_size(used_bytes),
+                target_names.join(", ")
+            )
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn migrate_and_remove_drive(
+        &self,
+        token: &str,
+        account_id: &str,
+        migrate: bool,
+        user_id: &str,
+        queue: &crate::upload_queue::UploadQueueManager,
+        progress: &ProgressTracker,
+    ) -> Result<Value, String> {
+        let target_id = account_id.trim().to_string();
+        let all_files = self.fetch_all_files(token)?;
+        let folders = self.fetch_all_folders(token)?;
+        let folder_names: HashMap<String, String> = folders
+            .into_iter()
+            .map(|f| (f.id, f.name))
+            .collect();
+
+        let drive_files: Vec<SbFileRow> = all_files
+            .into_iter()
+            .filter(|f| !is_folder_marker(f))
+            .filter(|f| matches!(parse_storage_key(&f.storage_key), StorageTarget::GDrive { account_id: ref aid, .. } if aid == &target_id))
+            .collect();
+
+        if !migrate || drive_files.is_empty() {
+            if !migrate && !drive_files.is_empty() {
+                let ids: Vec<String> = drive_files.iter().map(|f| f.id.clone()).collect();
+                for chunk in ids.chunks(50) {
+                    let _ = self.rest_delete(
+                        token,
+                        "files",
+                        &[("id", format!("in.({})", chunk.join(",")))],
+                    );
+                }
+            }
+            let _ = self.admin_remove_gdrive(token, &target_id);
+            self.add_hidden_drive_id(token, &target_id);
+            self.gdrive_accounts.lock().unwrap().clear();
+            return Ok(json!({
+                "ok": true,
+                "message": format!("Removed Google Drive #{target_id}.")
+            }));
+        }
+
+        // Build target pool excluding source Drive
+        let usage = self.get_storage_usage(token)?;
+        let src_key = format!("gdrive:{target_id}");
+        let mut pool_targets: Vec<(String, String, u64)> = usage
+            .storages
+            .iter()
+            .filter(|s| s.id != src_key && s.free_bytes > SAFETY_BUFFER_BYTES)
+            .map(|s| (s.id.clone(), s.name.clone(), s.free_bytes.saturating_sub(SAFETY_BUFFER_BYTES)))
+            .collect();
+        let total_bytes: u64 = drive_files.iter().map(|f| f.size_bytes.max(0) as u64).sum();
+
+        // Single-target preference if one fits all
+        let single_idx = pool_targets.iter().position(|(_, _, free)| *free >= total_bytes);
+        let mut mig_entries = Vec::with_capacity(drive_files.len());
+        for f in &drive_files {
+            let sz = f.size_bytes.max(0) as u64;
+            let chosen_id = if let Some(idx) = single_idx {
+                pool_targets[idx].2 = pool_targets[idx].2.saturating_sub(sz);
+                pool_targets[idx].0.clone()
+            } else {
+                let pos = pool_targets
+                    .iter()
+                    .position(|(_, _, free)| *free >= sz)
+                    .ok_or_else(|| "Not enough free space to migrate all files.".to_string())?;
+                pool_targets[pos].2 = pool_targets[pos].2.saturating_sub(sz);
+                pool_targets[pos].0.clone()
+            };
+            let fname = folder_names
+                .get(&f.folder_id)
+                .cloned()
+                .unwrap_or_else(|| "Migrated".into());
+            mig_entries.push(crate::upload_queue::PendingMigrationFile {
+                db_file_id: f.id.clone(),
+                file_name: f.name.clone(),
+                storage_key: f.storage_key.clone(),
+                size_bytes: sz,
+                sha256: f.sha256.clone(),
+                folder_id: f.folder_id.clone(),
+                folder_name: fname,
+                rel_in_folder: f.relative_in_folder.clone(),
+                target_storage: chosen_id,
+            });
+        }
+
+        let job = queue.save_migration_for_user(
+            user_id,
+            &target_id,
+            &format!("Google Drive #{target_id}"),
+            mig_entries,
+        );
+        self.execute_migration_job(token, &job, user_id, queue, progress)
+    }
+
+    pub fn execute_migration_job(
+        &self,
+        token: &str,
+        job: &crate::upload_queue::PendingMigrationJob,
+        user_id: &str,
+        queue: &crate::upload_queue::UploadQueueManager,
+        progress: &ProgressTracker,
+    ) -> Result<Value, String> {
+        let total = job.files.len();
+        progress.start(
+            "migrate",
+            format!("Migrating {} ({total} file(s))...", job.source_label),
+            total,
+        );
+
+        let done_set: std::collections::HashSet<&str> = job
+            .completed_file_ids
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        let mut newly_copied_keys: Vec<String> = Vec::new();
+        let mut migrated = 0usize;
+        let mut cancelled = false;
+
+        for (idx, mf) in job.files.iter().enumerate() {
+            if progress.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if done_set.contains(mf.db_file_id.as_str()) {
+                progress.step(idx + 1, total, format!("Already migrated: {}", mf.file_name));
+                continue;
+            }
+            progress.step(idx, total, format!("Downloading & verifying '{}'...", mf.file_name));
+            let live_tok = self.fresh_token(token);
+            let bytes = self.storage_download_bytes(&live_tok, &mf.storage_key)?;
+            Self::verify_bytes_integrity(&bytes, mf.size_bytes, &mf.sha256, &mf.file_name)?;
+
+            if progress.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+
+            let tmp_path = std::env::temp_dir().join(format!(
+                "dv_mig_{}_{}",
+                Uuid::new_v4(),
+                mf.file_name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+            ));
+            fs::write(&tmp_path, &bytes)
+                .map_err(|e| format!("Failed to stage '{}': {e}", mf.file_name))?;
+
+            let ext = Path::new(&mf.file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .unwrap_or_default();
+            let rel_parent = Path::new(&mf.rel_in_folder)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .replace('\\', "/");
+            let gdrive_folder_path = if rel_parent.is_empty() {
+                mf.folder_name.clone()
+            } else {
+                format!("{}/{}", mf.folder_name, rel_parent)
+            };
+
+            let up_res: Result<String, UploadAttemptError> =
+                if let Some(dst_acc) = mf.target_storage.strip_prefix("gdrive:") {
+                    self.gdrive_upload_file_attempt(
+                        &live_tok,
+                        dst_acc,
+                        &tmp_path,
+                        &mf.file_name,
+                        &gdrive_folder_path,
+                        mf.size_bytes,
+                        &format!("Google Drive #{dst_acc}"),
+                        progress,
+                        idx,
+                        total,
+                    )
+                } else {
+                    let key = make_storage_key(&mf.folder_id, &mf.db_file_id, &ext);
+                    self.supabase_upload_file_attempt(
+                        &live_tok,
+                        &key,
+                        &tmp_path,
+                        &mf.file_name,
+                        mf.size_bytes,
+                        progress,
+                    )
+                    .map(|()| key)
+                };
+            let _ = fs::remove_file(&tmp_path);
+
+            let new_key = match up_res {
+                Ok(k) => k,
+                Err(UploadAttemptError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    if !newly_copied_keys.is_empty() {
+                        self.storage_delete_keys_with_progress(
+                            &live_tok,
+                            &newly_copied_keys,
+                            progress,
+                            "Rolling back copied files",
+                        );
+                    }
+                    return Err(format!("Migration failed on '{}': {e:?}", mf.file_name));
+                }
+            };
+
+            // Verify DB swap before deleting old copy!
+            if let Err(e) = self.rest_patch(
+                &live_tok,
+                "files",
+                &[("id", format!("eq.{}", mf.db_file_id))],
+                &json!({ "storage_key": new_key }),
+            ) {
+                self.storage_delete_keys(&live_tok, &[new_key]);
+                return Err(format!("Failed to update DB for '{}': {e}", mf.file_name));
+            }
+            // Safe to remove old copy now
+            self.storage_delete_keys(&live_tok, &[mf.storage_key.clone()]);
+            newly_copied_keys.push(new_key);
+            queue.mark_migration_file_completed(user_id, &job.id, &mf.db_file_id);
+            migrated += 1;
+            progress.step(idx + 1, total, format!("Migrated & verified: {}", mf.file_name));
+        }
+
+        if cancelled {
+            return Err(CANCELLED_ERR.to_string());
+        }
+
+        queue.clear_migration_for_user(user_id);
+        let live_tok = self.fresh_token(token);
+        let _ = self.admin_remove_gdrive(&live_tok, &job.source_account_id);
+        self.add_hidden_drive_id(&live_tok, &job.source_account_id);
+        self.gdrive_accounts.lock().unwrap().clear();
+
+        Ok(json!({
+            "ok": true,
+            "migrated": migrated,
+            "message": format!("Migrated & verified {migrated} file(s), then removed {}.", job.source_label)
+        }))
+    }
+
     pub fn get_storage_usage(&self, token: &str) -> Result<StorageUsage, String> {
         let folders = self.fetch_all_folders(token)?;
         let files = self.fetch_all_files(token)?;
@@ -2274,10 +2708,11 @@ impl SupabaseBackend {
         let mut gdrive_first_label: Option<String> = None;
         let mut gdrive_ok_count: usize = 0;
 
+        let hidden_drives = self.get_hidden_drive_ids(token);
         if self.config.storage_provider == "gdrive" || !gd_counts.is_empty() {
             let accounts = self.fetch_gdrive_accounts(token, true);
             for acc in &accounts {
-                if !acc.ok {
+                if !acc.ok || hidden_drives.iter().any(|h| h == &acc.id) {
                     continue;
                 }
                 gdrive_ok_count += 1;
@@ -2313,7 +2748,7 @@ impl SupabaseBackend {
                     acc.limit_bytes,
                     file_count,
                 );
-                bd.removable = acc.removable;
+                bd.removable = true;
                 storages.push(bd);
             }
         }
@@ -4641,7 +5076,7 @@ impl SupabaseBackend {
         // - Exists with different size or hash -> upload-first, swap-last (except add_new mode)
         // - Cloud-only extra files (friend's files / subfolders) -> kept untouched
         if job.files.is_empty() {
-            queue.clear();
+            queue.clear_for_user(&job.user_id);
             return Ok(FolderUploadResult {
                 folder_name: job.target_folder.clone(),
                 mode: "resume".into(),
@@ -4894,7 +5329,7 @@ impl SupabaseBackend {
             return Err(CANCELLED_ERR.to_string());
         }
 
-        queue.clear();
+        queue.clear_for_user(&job.user_id);
         let copied = uploaded_full_paths.len();
         if copied == 0 && skipped_count == 0 && !failed_files.is_empty() {
             return Err(failed_files.into_iter().take(5).collect::<Vec<_>>().join("; "));
@@ -5391,11 +5826,24 @@ impl SupabaseBackend {
         progress.step(0, 0, &file.name);
 
         let bytes = self.storage_download_bytes(token, &file.storage_key)?;
+        Self::verify_bytes_integrity(&bytes, file.size_bytes.max(0) as u64, &file.sha256, &file.name)?;
         if let Some(parent) = destination_file.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create destination dir: {e}"))?;
         }
-        fs::write(destination_file, bytes).map_err(|e| format!("Failed to save file: {e}"))?;
+        // Atomic .part write so interrupted/corrupt videos are never left with final filename
+        let part_path = destination_file.with_extension(format!(
+            "{}.part",
+            destination_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("tmp")
+        ));
+        fs::write(&part_path, &bytes).map_err(|e| format!("Failed to save file: {e}"))?;
+        if let Err(e) = fs::rename(&part_path, destination_file) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("Failed to finalize downloaded file: {e}"));
+        }
 
         let now = Utc::now().to_rfc3339();
         let next_count = file.download_count.max(0) + 1;
@@ -5527,13 +5975,25 @@ impl SupabaseBackend {
             }
             progress.step(idx, total, &f.name);
             let bytes = self.storage_download_bytes(token, &f.storage_key)?;
+            Self::verify_bytes_integrity(&bytes, f.size_bytes.max(0) as u64, &f.sha256, &f.name)?;
             let out_path = dest_root.join(&f.relative_in_folder);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Cannot create subfolder: {e}"))?;
             }
-            fs::write(&out_path, bytes)
+            let part_path = out_path.with_extension(format!(
+                "{}.part",
+                out_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("tmp")
+            ));
+            fs::write(&part_path, &bytes)
                 .map_err(|e| format!("Failed to write '{}': {e}", f.name))?;
+            if let Err(e) = fs::rename(&part_path, &out_path) {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("Failed to finalize '{}': {e}", f.name));
+            }
             progress.step(idx + 1, total, &f.name);
         }
 
@@ -5626,7 +6086,7 @@ impl SupabaseBackend {
                     .collect();
 
                 let snap_ids: Vec<String> = sub_rows.iter().map(|r| r.id.clone()).collect();
-                let del_job_id = del_queue.map(|qm| qm.save_delete(relative_path, sub_rows.len(), snap_ids).id);
+                let del_job_id = del_queue.map(|qm| qm.save_delete_for_user(actor, relative_path, sub_rows.len(), snap_ids).id);
                 let del_ctx = del_queue.zip(del_job_id.as_deref());
 
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
@@ -5739,7 +6199,7 @@ impl SupabaseBackend {
                     .collect();
 
                 let snap_ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
-                let del_job_id = del_queue.map(|qm| qm.save_delete(&folder.name, files.len(), snap_ids).id);
+                let del_job_id = del_queue.map(|qm| qm.save_delete_for_user(actor, &folder.name, files.len(), snap_ids).id);
                 let del_ctx = del_queue.zip(del_job_id.as_deref());
 
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)

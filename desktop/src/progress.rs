@@ -1,12 +1,14 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressState {
+    pub task_id: String,
     pub active: bool,
-    pub operation: String, // "upload" | "delete" | "download" | "inspect" | ""
+    pub operation: String, // "upload" | "delete" | "download" | "inspect" | "migrate" | ""
     pub title: String,
     pub current_item: String,
     pub completed: usize,
@@ -19,6 +21,7 @@ pub struct ProgressState {
 impl Default for ProgressState {
     fn default() -> Self {
         Self {
+            task_id: String::new(),
             active: false,
             operation: String::new(),
             title: String::new(),
@@ -33,16 +36,28 @@ impl Default for ProgressState {
 }
 
 pub struct ProgressTracker {
+    id: String,
     state: Mutex<ProgressState>,
     cancelled: AtomicBool,
+    manager: Option<Arc<TaskManagerInner>>,
+}
+
+struct TaskManagerInner {
+    tasks: Mutex<HashMap<String, Arc<ProgressTracker>>>,
 }
 
 impl ProgressTracker {
     pub fn new() -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(ProgressState::default()),
             cancelled: AtomicBool::new(false),
+            manager: None,
         }
+    }
+
+    pub fn task_id(&self) -> &str {
+        &self.id
     }
 
     pub fn snapshot(&self) -> ProgressState {
@@ -52,6 +67,7 @@ impl ProgressTracker {
     pub fn start(&self, operation: &str, title: impl Into<String>, total: usize) {
         self.cancelled.store(false, Ordering::SeqCst);
         let mut s = self.state.lock().unwrap();
+        s.task_id = self.id.clone();
         s.active = true;
         s.operation = operation.to_string();
         s.title = title.into();
@@ -65,6 +81,7 @@ impl ProgressTracker {
 
     pub fn step(&self, completed: usize, total: usize, current_item: impl Into<String>) {
         let mut s = self.state.lock().unwrap();
+        s.task_id = self.id.clone();
         s.active = true;
         s.completed = completed;
         s.total = total;
@@ -94,6 +111,7 @@ impl ProgressTracker {
 
     pub fn set_rollback_status(&self, msg: impl Into<String>) {
         let mut s = self.state.lock().unwrap();
+        s.task_id = self.id.clone();
         s.active = true;
         s.cancelling = true;
         s.indeterminate = true;
@@ -118,8 +136,96 @@ impl ProgressTracker {
 
     pub fn finish(&self) {
         self.cancelled.store(false, Ordering::SeqCst);
-        let mut s = self.state.lock().unwrap();
-        *s = ProgressState::default();
+        {
+            let mut s = self.state.lock().unwrap();
+            *s = ProgressState::default();
+        }
+        if let Some(ref mgr) = self.manager {
+            mgr.tasks.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+/// Manages multiple concurrent, independently cancelable background tasks.
+#[derive(Clone)]
+pub struct TaskManager {
+    inner: Arc<TaskManagerInner>,
+}
+
+impl TaskManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(TaskManagerInner {
+                tasks: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Create and register a new independent task tracker.
+    /// The task automatically unregisters itself when `finish()` or `ProgressGuard` drops.
+    pub fn spawn_task(
+        &self,
+        operation: &str,
+        title: impl Into<String>,
+        total: usize,
+    ) -> Arc<ProgressTracker> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let tracker = Arc::new(ProgressTracker {
+            id: id.clone(),
+            state: Mutex::new(ProgressState::default()),
+            cancelled: AtomicBool::new(false),
+            manager: Some(Arc::clone(&self.inner)),
+        });
+        tracker.start(operation, title, total);
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&tracker));
+        tracker
+    }
+
+    pub fn active_snapshots(&self) -> Vec<ProgressState> {
+        let guard = self.inner.tasks.lock().unwrap();
+        let mut list: Vec<ProgressState> = guard
+            .values()
+            .map(|t| t.snapshot())
+            .filter(|s| s.active)
+            .collect();
+        list.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        list
+    }
+
+    pub fn has_active(&self) -> bool {
+        let guard = self.inner.tasks.lock().unwrap();
+        guard.values().any(|t| t.snapshot().active)
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        let target = {
+            let guard = self.inner.tasks.lock().unwrap();
+            guard.get(task_id).cloned()
+        };
+        if let Some(t) = target {
+            t.request_cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let list: Vec<Arc<ProgressTracker>> = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for t in list {
+            t.request_cancel();
+        }
     }
 }
 
@@ -143,5 +249,46 @@ impl<'a> ProgressGuard<'a> {
 impl Drop for ProgressGuard<'_> {
     fn drop(&mut self) {
         self.tracker.finish();
+    }
+}
+
+/// RAII guard for an owned `Arc<ProgressTracker>` returned by `TaskManager::spawn_task`.
+pub struct OwnedTaskGuard {
+    pub tracker: Arc<ProgressTracker>,
+}
+
+impl OwnedTaskGuard {
+    pub fn new(tracker: Arc<ProgressTracker>) -> Self {
+        Self { tracker }
+    }
+}
+
+impl Drop for OwnedTaskGuard {
+    fn drop(&mut self) {
+        self.tracker.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_manager_runs_and_cancels_tasks_independently() {
+        let tm = TaskManager::new();
+        let t1 = tm.spawn_task("upload", "Upload A", 10);
+        let t2 = tm.spawn_task("delete", "Delete B", 5);
+        assert!(tm.has_active());
+        assert_eq!(tm.active_snapshots().len(), 2);
+
+        // Cancelling t1 must NOT cancel t2
+        assert!(tm.cancel_task(t1.task_id()));
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        t1.finish();
+        assert_eq!(tm.active_snapshots().len(), 1);
+        t2.finish();
+        assert!(!tm.has_active());
     }
 }

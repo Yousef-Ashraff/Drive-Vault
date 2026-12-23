@@ -12,7 +12,7 @@ use crate::auth::{AuthManager, PublicUser};
 use crate::clipboard::read_clipboard_paths;
 use crate::logger;
 use crate::metadata::MetadataStore;
-use crate::progress::{ProgressGuard, ProgressTracker};
+use crate::progress::{OwnedTaskGuard, ProgressGuard, ProgressTracker, TaskManager};
 use crate::search::{suggest_items, HistoryManager};
 use crate::storage::{
     apply_folder_upload, create_folder, create_folder_at, delete_item, download_file_to,
@@ -34,6 +34,7 @@ pub struct AppState {
     pub metadata: MetadataStore,
     pub supabase: Option<SupabaseBackend>,
     pub progress: ProgressTracker,
+    pub tasks: TaskManager,
     pub undo: UndoManager,
     pub upload_queue: UploadQueueManager,
     pub access: AccessControlManager,
@@ -130,6 +131,23 @@ struct DeleteReq {
 #[derive(Deserialize)]
 struct RemoveGDriveReq {
     account_id: String,
+}
+
+#[derive(Deserialize)]
+struct MigrateRemoveGDriveReq {
+    account_id: String,
+    #[serde(default = "default_true")]
+    migrate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CancelTaskReq {
+    #[serde(default)]
+    task_id: String,
 }
 
 #[derive(Deserialize)]
@@ -601,17 +619,49 @@ fn handle_request(state: &AppState, mut req: Request) {
         return;
     }
 
-    // Live operation progress polling endpoint
+    // Live operation progress polling endpoint (returns active multi-task list + legacy single snapshot)
     if method == Method::Get && path == "/api/progress" {
-        let snap = state.progress.snapshot();
-        let _ = req.respond(json_response(200, &snap));
+        let tasks = state.tasks.active_snapshots();
+        let legacy = state.progress.snapshot();
+        let primary = tasks.first().cloned().unwrap_or(legacy);
+        let _ = req.respond(json_response(
+            200,
+            &json!({
+                "task_id": primary.task_id,
+                "active": primary.active || !tasks.is_empty(),
+                "operation": primary.operation,
+                "title": primary.title,
+                "current_item": primary.current_item,
+                "completed": primary.completed,
+                "total": primary.total,
+                "percent": primary.percent,
+                "indeterminate": primary.indeterminate,
+                "cancelling": primary.cancelling,
+                "tasks": tasks
+            }),
+        ));
         return;
     }
 
-    // Cancel active operation (triggers rollback in worker thread)
+    if method == Method::Get && path == "/api/tasks" {
+        let tasks = state.tasks.active_snapshots();
+        let _ = req.respond(json_response(200, &json!({ "tasks": tasks })));
+        return;
+    }
+
+    // Cancel specific task (by task_id) or fallback to legacy single active operation
     if method == Method::Post && path == "/api/progress/cancel" {
-        logger::log("CANCEL", "User clicked Cancel on progress bar");
-        state.progress.request_cancel();
+        let tid = read_json_body::<CancelTaskReq>(&mut req)
+            .map(|b| b.task_id)
+            .unwrap_or_default();
+        if !tid.trim().is_empty() {
+            logger::log("CANCEL", &format!("User cancelled task_id={tid}"));
+            let _ = state.tasks.cancel_task(tid.trim());
+        } else {
+            logger::log("CANCEL", "User clicked Cancel on progress bar");
+            state.progress.request_cancel();
+            state.tasks.cancel_all();
+        }
         let _ = req.respond(json_response(200, &json!({ "ok": true })));
         return;
     }
@@ -1234,7 +1284,7 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         }
 
-        (Method::Get, "/api/upload/queue") => match state.upload_queue.load() {
+        (Method::Get, "/api/upload/queue") => match state.upload_queue.load_for_user(&user.id) {
             None => json_response(200, &json!({ "has_pending": false })),
             Some(job) => {
                 let remaining = job.remaining_files().len();
@@ -1259,25 +1309,36 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         },
 
-        (Method::Post, "/api/upload/queue/resume") => match state.upload_queue.load() {
+        (Method::Post, "/api/upload/queue/resume") => match state.upload_queue.load_for_user(&user.id) {
             None => json_response(200, &json!({ "cancelled": true, "message": "No pending upload found." })),
             Some(job) => match state.supabase {
-                Some(ref sb) => match sb.resume_upload_job(
-                    &tok,
-                    &job,
-                    &state.upload_queue,
-                    &user.username,
-                    &state.progress,
-                ) {
-                    Ok(result) => json_response(200, &result),
-                    Err(e) if e == CANCELLED_ERR => json_response(
-                        200,
-                        &json!({ "cancelled": true, "message": "Resumed upload cancelled & rolled back." }),
-                    ),
-                    Err(e) => err_response(400, e),
-                },
+                Some(ref sb) => {
+                    let task = state.tasks.spawn_task(
+                        "upload",
+                        format!("Resuming '{}'...", job.target_folder),
+                        job.files.len(),
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
+                    match sb.resume_upload_job(
+                        &tok,
+                        &job,
+                        &state.upload_queue,
+                        &user.username,
+                        &task,
+                    ) {
+                        Ok(result) => {
+                            state.upload_queue.clear_for_user(&user.id);
+                            json_response(200, &result)
+                        }
+                        Err(e) if e == CANCELLED_ERR => json_response(
+                            200,
+                            &json!({ "cancelled": true, "message": "Resumed upload cancelled & rolled back." }),
+                        ),
+                        Err(e) => err_response(400, e),
+                    }
+                }
                 None => {
-                    state.upload_queue.clear();
+                    state.upload_queue.clear_for_user(&user.id);
                     json_response(
                         200,
                         &json!({ "cancelled": true, "message": "Queue cleared (local mode)." }),
@@ -1286,7 +1347,7 @@ fn handle_request(state: &AppState, mut req: Request) {
             },
         },
 
-        (Method::Get, "/api/delete/queue") => match state.upload_queue.load_delete() {
+        (Method::Get, "/api/delete/queue") => match state.upload_queue.load_delete_for_user(&user.username) {
             None => json_response(200, &json!({ "has_pending": false })),
             Some(job) => {
                 let cloud_state = state
@@ -1310,69 +1371,201 @@ fn handle_request(state: &AppState, mut req: Request) {
             }
         },
 
-        (Method::Post, "/api/delete/queue/resume") => match state.upload_queue.load_delete() {
+        (Method::Post, "/api/delete/queue/resume") => match state.upload_queue.load_delete_for_user(&user.username) {
             None => json_response(200, &json!({ "cancelled": true, "message": "No interrupted delete found." })),
             Some(job) => match state.supabase {
-                Some(ref sb) => match sb.delete_item_tracked_with_snapshot(
-                    &tok,
-                    &job.target_path,
-                    &user.username,
-                    &state.progress,
-                    Some(&state.upload_queue),
-                    Some(&job.snapshot_file_ids),
-                ) {
-                    Ok(res) => json_response(200, &res),
-                    Err(e) if e == CANCELLED_ERR => json_response(
-                        200,
-                        &json!({ "cancelled": true, "message": "Delete cancelled and files restored." }),
-                    ),
-                    Err(e) => {
-                        state.upload_queue.clear_delete();
-                        err_response(400, e)
+                Some(ref sb) => {
+                    let task = state.tasks.spawn_task(
+                        "delete",
+                        format!("Resuming delete '{}'...", job.target_path),
+                        job.snapshot_file_ids.len().max(1),
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
+                    match sb.delete_item_tracked_with_snapshot(
+                        &tok,
+                        &job.target_path,
+                        &user.username,
+                        &task,
+                        Some(&state.upload_queue),
+                        Some(&job.snapshot_file_ids),
+                    ) {
+                        Ok(res) => {
+                            state.upload_queue.clear_delete_for_user(&user.username);
+                            json_response(200, &res)
+                        }
+                        Err(e) if e == CANCELLED_ERR => {
+                            state.upload_queue.clear_delete_for_user(&user.username);
+                            json_response(
+                                200,
+                                &json!({ "cancelled": true, "message": "Delete cancelled and files restored." }),
+                            )
+                        }
+                        Err(e) => {
+                            state.upload_queue.clear_delete_for_user(&user.username);
+                            err_response(400, e)
+                        }
                     }
-                },
+                }
                 None => {
-                    state.upload_queue.clear_delete();
+                    state.upload_queue.clear_delete_for_user(&user.username);
                     json_response(200, &json!({ "cancelled": true, "message": "Delete queue cleared." }))
                 }
             },
         },
 
-        (Method::Post, "/api/delete/queue/restore") => match state.upload_queue.load_delete() {
+        (Method::Post, "/api/delete/queue/restore") => match state.upload_queue.load_delete_for_user(&user.username) {
             None => json_response(200, &json!({ "ok": true, "message": "No interrupted delete found." })),
             Some(job) => match state.supabase {
-                Some(ref sb) => match sb.restore_deleted_job(
-                    &tok,
-                    &job,
-                    &state.upload_queue,
-                    &state.progress,
-                ) {
-                    Ok(msg) => json_response(200, &json!({ "ok": true, "message": msg })),
-                    Err(e) => err_response(400, e),
-                },
+                Some(ref sb) => {
+                    let task = state.tasks.spawn_task(
+                        "delete",
+                        format!("Restoring '{}' from Trash...", job.target_path),
+                        job.trashed_items.len().max(1),
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
+                    match sb.restore_deleted_job(
+                        &tok,
+                        &job,
+                        &state.upload_queue,
+                        &task,
+                    ) {
+                        Ok(msg) => {
+                            state.upload_queue.clear_delete_for_user(&user.username);
+                            json_response(200, &json!({ "ok": true, "message": msg }))
+                        }
+                        Err(e) => err_response(400, e),
+                    }
+                }
                 None => {
-                    state.upload_queue.clear_delete();
+                    state.upload_queue.clear_delete_for_user(&user.username);
                     json_response(200, &json!({ "ok": true, "message": "Delete queue cleared." }))
                 }
             },
         },
 
         (Method::Post, "/api/upload/queue/discard") => {
-            if let Some(job) = state.upload_queue.load() {
-                if !job.completed_rels.is_empty() && job.kind == "folder_root" {
-                    if let Some(ref sb) = state.supabase {
-                        let _ = sb.delete_item(&tok, &job.target_folder, &user.username, &state.progress);
+            // Safe Discard: even for brand-new folder uploads, remove ONLY files belonging
+            // to this upload job; keep any files added by friends while offline!
+            if let Some(job) = state.upload_queue.load_for_user(&user.id) {
+                if let Some(ref sb) = state.supabase {
+                    if !job.completed_rels.is_empty() && job.kind == "folder_root" {
+                        let task = state.tasks.spawn_task(
+                            "delete",
+                            format!("Cleaning up '{}'...", job.target_folder),
+                            job.completed_rels.len(),
+                        );
+                        let _tg = OwnedTaskGuard::new(task.clone());
+                        if let Ok(contents) = sb.list_folder_contents(&tok, &job.target_folder) {
+                            let uploaded_set: std::collections::HashSet<String> = job
+                                .files
+                                .iter()
+                                .map(|f| f.rel_in_folder.replace('\\', "/").to_lowercase())
+                                .collect();
+                            let has_friend_files = contents.files.iter().any(|cf| {
+                                let rel = cf
+                                    .relative_path
+                                    .split_once('/')
+                                    .map(|(_, r)| r)
+                                    .unwrap_or(&cf.name)
+                                    .replace('\\', "/")
+                                    .to_lowercase();
+                                !uploaded_set.contains(&rel)
+                            });
+                            if has_friend_files {
+                                for rel in &job.completed_rels {
+                                    let p = format!("{}/{}", job.target_folder, rel);
+                                    let _ = sb.delete_item(&tok, &p, &user.username, &task);
+                                }
+                            } else {
+                                let _ = sb.delete_item(&tok, &job.target_folder, &user.username, &task);
+                            }
+                        }
                     }
                 }
                 if !job.source_folder.trim().is_empty() {
                     win_shell::cleanup_if_mtp_temp(Path::new(&job.source_folder));
                 }
             }
-            state.upload_queue.clear();
+            state.upload_queue.clear_for_user(&user.id);
             json_response(
                 200,
-                &json!({ "ok": true, "message": "Pending upload cancelled and cleaned up." }),
+                &json!({ "ok": true, "message": "Pending upload cancelled and cleaned up (teammate files preserved)." }),
             )
+        }
+
+        (Method::Get, "/api/migration/queue") => match state.upload_queue.load_migration_for_user(&user.id) {
+            None => json_response(200, &json!({ "has_pending": false })),
+            Some(job) => json_response(
+                200,
+                &json!({
+                    "has_pending": true,
+                    "id": job.id,
+                    "source_account_id": job.source_account_id,
+                    "source_label": job.source_label,
+                    "total_files": job.files.len(),
+                    "remaining_count": job.remaining_count(),
+                    "created_at": job.created_at
+                }),
+            ),
+        },
+
+        (Method::Post, "/api/migration/queue/resume") => match state.upload_queue.load_migration_for_user(&user.id) {
+            None => json_response(200, &json!({ "cancelled": true, "message": "No pending migration found." })),
+            Some(job) => match state.supabase {
+                Some(ref sb) => {
+                    let task = state.tasks.spawn_task(
+                        "migrate",
+                        format!("Resuming migration of {}...", job.source_label),
+                        job.files.len(),
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
+                    match sb.execute_migration_job(&tok, &job, &user.id, &state.upload_queue, &task) {
+                        Ok(v) => json_response(200, &v),
+                        Err(e) if e == CANCELLED_ERR => json_response(
+                            200,
+                            &json!({ "cancelled": true, "message": "Migration paused — source Drive stays connected." }),
+                        ),
+                        Err(e) => err_response(400, e),
+                    }
+                }
+                None => err_response(400, "Migration is only available in Cloud mode."),
+            },
+        },
+
+        (Method::Post, "/api/migration/queue/discard") => {
+            state.upload_queue.clear_migration_for_user(&user.id);
+            json_response(
+                200,
+                &json!({ "ok": true, "message": "Migration cancelled. Source Google Drive remains connected with all remaining files intact." }),
+            )
+        }
+
+        (Method::Get, "/api/download/queue") => match state.upload_queue.load_download_for_user(&user.id) {
+            None => json_response(200, &json!({ "has_pending": false })),
+            Some(job) => json_response(
+                200,
+                &json!({
+                    "has_pending": true,
+                    "id": job.id,
+                    "kind": job.kind,
+                    "source_path": job.source_path,
+                    "destination_path": job.destination_path,
+                    "total_files": job.files.len(),
+                    "remaining_count": job.remaining_count(),
+                    "created_at": job.created_at
+                }),
+            ),
+        },
+
+        (Method::Post, "/api/download/queue/discard") => {
+            if let Some(job) = state.upload_queue.load_download_for_user(&user.id) {
+                if job.kind == "zip" || job.kind == "file" {
+                    let p = PathBuf::from(&job.destination_path);
+                    let _ = std::fs::remove_file(p.with_extension("part"));
+                }
+            }
+            state.upload_queue.clear_download_for_user(&user.id);
+            json_response(200, &json!({ "ok": true, "message": "Pending download cleared." }))
         }
 
         (Method::Post, "/api/upload/folder/apply") => {
@@ -1395,24 +1588,31 @@ fn handle_request(state: &AppState, mut req: Request) {
                         _ => "folder_root",
                     };
                     let entries = collect_folder_queue_entries(&src, "");
+                    let total_entries = entries.len();
                     let q_job_id = if !entries.is_empty() {
                         Some(
                             state
                                 .upload_queue
-                                .save_new(job_kind, &folder_name, &src.to_string_lossy(), entries)
+                                .save_new_for_user(&user.id, job_kind, &folder_name, &src.to_string_lossy(), entries)
                                 .id,
                         )
                     } else {
                         None
                     };
                     let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
+                    let task = state.tasks.spawn_task(
+                        "upload",
+                        format!("Uploading folder '{}'...", folder_name),
+                        total_entries,
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
                     let res = match state.supabase {
                         Some(ref sb) => sb.apply_folder_upload_with_queue(
                             &tok,
                             &src,
                             &body.mode,
                             &user.username,
-                            &state.progress,
+                            &task,
                             q_ctx,
                         ),
                         None => {
@@ -1434,7 +1634,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                         }
                     };
                     // Queue is complete (or cancelled & rolled back)
-                    state.upload_queue.clear();
+                    state.upload_queue.clear_for_user(&user.id);
                     // Always remove staged MTP temp folder after upload completes or fails
                     win_shell::cleanup_if_mtp_temp(&src);
                     match res {
@@ -1506,24 +1706,31 @@ fn handle_request(state: &AppState, mut req: Request) {
                                 }
                             };
                             let entries = collect_folder_queue_entries(&src, &rel_prefix);
+                            let total_entries = entries.len();
                             let q_job_id = if !entries.is_empty() {
                                 Some(
                                     state
                                         .upload_queue
-                                        .save_new("folder_nested", &parent, &src.to_string_lossy(), entries)
+                                        .save_new_for_user(&user.id, "folder_nested", &parent, &src.to_string_lossy(), entries)
                                         .id,
                                 )
                             } else {
                                 None
                             };
                             let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
+                            let task = state.tasks.spawn_task(
+                                "upload",
+                                format!("Uploading subfolder '{}'...", sub_name),
+                                total_entries,
+                            );
+                            let _tg = OwnedTaskGuard::new(task.clone());
                             let res = match state.supabase {
                                 Some(ref sb) => sb.upload_folder_into_parent_with_queue(
                                     &tok,
                                     &parent,
                                     &src,
                                     &user.username,
-                                    &state.progress,
+                                    &task,
                                     q_ctx,
                                 ),
                                 None => {
@@ -1538,7 +1745,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     apply_folder_upload(&dst_parent, &src, "create")
                                 }
                             };
-                            state.upload_queue.clear();
+                            state.upload_queue.clear_for_user(&user.id);
                             win_shell::cleanup_if_mtp_temp(&src);
                             match res {
                                 Ok(result) => json_response(200, &result),
@@ -1594,24 +1801,31 @@ fn handle_request(state: &AppState, mut req: Request) {
                         }
                     };
                     let entries = collect_folder_queue_entries(&src, &rel_prefix);
+                    let total_entries = entries.len();
                     let q_job_id = if !entries.is_empty() {
                         Some(
                             state
                                 .upload_queue
-                                .save_new("folder_nested", &parent, &src.to_string_lossy(), entries)
+                                .save_new_for_user(&user.id, "folder_nested", &parent, &src.to_string_lossy(), entries)
                                 .id,
                         )
                     } else {
                         None
                     };
                     let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
+                    let task = state.tasks.spawn_task(
+                        "upload",
+                        format!("Uploading subfolder '{}'...", sub_name),
+                        total_entries,
+                    );
+                    let _tg = OwnedTaskGuard::new(task.clone());
                     let res = match state.supabase {
                         Some(ref sb) => sb.upload_folder_into_parent_with_queue(
                             &tok,
                             &parent,
                             &src,
                             &user.username,
-                            &state.progress,
+                            &task,
                             q_ctx,
                         ),
                         None => {
@@ -1626,7 +1840,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                             apply_folder_upload(&dst_parent, &src, "create")
                         }
                     };
-                    state.upload_queue.clear();
+                    state.upload_queue.clear_for_user(&user.id);
                     win_shell::cleanup_if_mtp_temp(&src);
                     match res {
                         Ok(result) => json_response(200, &result),
@@ -1675,20 +1889,26 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     Some(
                                         state
                                             .upload_queue
-                                            .save_new("files", &body.folder_path, "", entries)
+                                            .save_new_for_user(&user.id, "files", &body.folder_path, "", entries)
                                             .id,
                                     )
                                 } else {
                                     None
                                 };
                                 let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
+                                let task = state.tasks.spawn_task(
+                                    "upload",
+                                    format!("Uploading {} file(s) to '{}'...", files.len(), body.folder_path),
+                                    files.len(),
+                                );
+                                let _tg = OwnedTaskGuard::new(task.clone());
                                 let res = match state.supabase {
                                     Some(ref sb) => sb.upload_files_to_folder_with_queue(
                                         &tok,
                                         &body.folder_path,
                                         &files,
                                         &user.username,
-                                        &state.progress,
+                                        &task,
                                         q_ctx,
                                     ),
                                     None => {
@@ -1717,7 +1937,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                         })
                                     }
                                 };
-                                state.upload_queue.clear();
+                                state.upload_queue.clear_for_user(&user.id);
                                 match res {
                                     Ok(result) => {
                                         if !result.uploaded.is_empty() {
@@ -1780,20 +2000,26 @@ fn handle_request(state: &AppState, mut req: Request) {
                             Some(
                                 state
                                     .upload_queue
-                                    .save_new("files", &body.folder_path, &src_hint, entries)
+                                    .save_new_for_user(&user.id, "files", &body.folder_path, &src_hint, entries)
                                     .id,
                             )
                         } else {
                             None
                         };
                         let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
+                        let task = state.tasks.spawn_task(
+                            "upload",
+                            format!("Uploading {} file(s) to '{}'...", paths.len(), body.folder_path),
+                            paths.len(),
+                        );
+                        let _tg = OwnedTaskGuard::new(task.clone());
                         let res = match state.supabase {
                             Some(ref sb) => sb.upload_files_to_folder_with_queue(
                                 &tok,
                                 &body.folder_path,
                                 &paths,
                                 &user.username,
-                                &state.progress,
+                                &task,
                                 q_ctx,
                             ),
                             None => {
@@ -1818,7 +2044,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     })
                             }
                         };
-                        state.upload_queue.clear();
+                        state.upload_queue.clear_for_user(&user.id);
                         for p in &paths {
                             win_shell::cleanup_if_mtp_temp(p);
                         }
@@ -2077,12 +2303,18 @@ fn handle_request(state: &AppState, mut req: Request) {
                     return;
                 }
                 let backup = backup_before_delete(state, &tok, &body.path, &user.username);
+                let task = state.tasks.spawn_task(
+                    "delete",
+                    format!("Deleting '{}'...", body.path),
+                    0,
+                );
+                let _tg = OwnedTaskGuard::new(task.clone());
                 let res = match state.supabase {
                     Some(ref sb) => sb.delete_item_tracked(
                         &tok,
                         &body.path,
                         &user.username,
-                        &state.progress,
+                        &task,
                         Some(&state.upload_queue),
                     ),
                     None => {
@@ -2176,6 +2408,51 @@ fn handle_request(state: &AppState, mut req: Request) {
                         400,
                         "Adding Google Drive storage is only available in Cloud (Supabase) mode.",
                     ),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/admin/storage/inspect-remove") => {
+            match read_json_body::<RemoveGDriveReq>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => match sb.inspect_drive_removal(&tok, &body.account_id) {
+                        Ok(v) => json_response(200, &v),
+                        Err(e) => err_response(400, e),
+                    },
+                    None => err_response(400, "Only available in Cloud mode."),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+
+        (Method::Post, "/api/admin/storage/migrate-remove") => {
+            match read_json_body::<MigrateRemoveGDriveReq>(&mut req) {
+                Ok(body) => match state.supabase {
+                    Some(ref sb) => {
+                        let task = state.tasks.spawn_task(
+                            "migrate",
+                            format!("Removing Google Drive #{}...", body.account_id),
+                            0,
+                        );
+                        let _tg = OwnedTaskGuard::new(task.clone());
+                        match sb.migrate_and_remove_drive(
+                            &tok,
+                            &body.account_id,
+                            body.migrate,
+                            &user.id,
+                            &state.upload_queue,
+                            &task,
+                        ) {
+                            Ok(v) => json_response(200, &v),
+                            Err(e) if e == CANCELLED_ERR => json_response(
+                                200,
+                                &json!({ "cancelled": true, "message": "Migration cancelled — source Google Drive stays connected." }),
+                            ),
+                            Err(e) => err_response(400, e),
+                        }
+                    }
+                    None => err_response(400, "Only available in Cloud mode."),
                 },
                 Err(e) => err_response(400, e),
             }

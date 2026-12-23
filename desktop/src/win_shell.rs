@@ -71,13 +71,13 @@ pub fn cleanup_if_mtp_temp(path: &Path) {
 }
 
 /// Best-effort cleanup of stale temp folders from previous interrupted runs.
-/// Skips any temp folder referenced by an active resume queue entry (`protected_source`).
-pub fn cleanup_stale_temp_dirs(protected_source: Option<&str>) {
+/// Skips any temp folder referenced by ANY user's unfinished resume queue (`protected_sources`).
+pub fn cleanup_stale_temp_dirs(protected_sources: &[String]) {
     let temp_base = std::env::temp_dir();
     let Ok(entries) = std::fs::read_dir(&temp_base) else {
         return;
     };
-    let protected_lower = protected_source.map(|s| s.to_lowercase());
+    let protected_lower: Vec<String> = protected_sources.iter().map(|s| s.to_lowercase()).collect();
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(2 * 3600));
     for entry in entries.flatten() {
@@ -85,14 +85,13 @@ pub fn cleanup_stale_temp_dirs(protected_source: Option<&str>) {
         if !name.starts_with(TEMP_DIR_PREFIX) {
             continue;
         }
-        if let Some(ref prot) = protected_lower {
-            if prot.contains(&name.to_lowercase()) {
-                crate::logger::log(
-                    "MTP",
-                    &format!("Keeping staged temp dir '{}' for unfinished resume job", entry.path().display()),
-                );
-                continue;
-            }
+        let name_lower = name.to_lowercase();
+        if protected_lower.iter().any(|p| p.contains(&name_lower)) {
+            crate::logger::log(
+                "MTP",
+                &format!("Keeping staged temp dir '{}' for unfinished resume job", entry.path().display()),
+            );
+            continue;
         }
         let is_old = match (entry.metadata().and_then(|m| m.modified()).ok(), cutoff) {
             (Some(mod_time), Some(limit)) => mod_time < limit,

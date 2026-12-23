@@ -38,7 +38,7 @@ fn load_app_icon() -> Option<Icon> {
 use crate::access_control::AccessControlManager;
 use crate::auth::AuthManager;
 use crate::metadata::MetadataStore;
-use crate::progress::ProgressTracker;
+use crate::progress::{ProgressTracker, TaskManager};
 use crate::search::HistoryManager;
 use crate::server::{start_local_server, AppState};
 use crate::supabase::{load_supabase_config, SupabaseBackend};
@@ -130,8 +130,8 @@ fn main() {
 
     logger::init(&app_data_dir);
     let upload_queue = UploadQueueManager::new(&app_data_dir);
-    let protected_mtp = upload_queue.protected_source_path();
-    win_shell::cleanup_stale_temp_dirs(protected_mtp.as_deref());
+    let protected_mtps = upload_queue.all_protected_source_paths();
+    win_shell::cleanup_stale_temp_dirs(&protected_mtps);
     std::panic::set_hook(Box::new(|info| {
         logger::log("PANIC", &format!("{info}"));
     }));
@@ -160,6 +160,7 @@ fn main() {
         metadata: MetadataStore::new(&app_data_dir),
         supabase,
         progress: ProgressTracker::new(),
+        tasks: TaskManager::new(),
         undo: UndoManager::new(&app_data_dir),
         upload_queue,
         access: AccessControlManager::new(&app_data_dir),
@@ -267,11 +268,12 @@ fn main() {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(400));
             let snap = monitor_state.progress.snapshot();
-            let is_busy = snap.active
-                && matches!(
-                    snap.operation.as_str(),
-                    "upload" | "inspect" | "download" | "delete"
-                );
+            let is_busy = monitor_state.tasks.has_active()
+                || (snap.active
+                    && matches!(
+                        snap.operation.as_str(),
+                        "upload" | "inspect" | "download" | "delete" | "migrate"
+                    ));
             if was_busy && !is_busy {
                 let _ = monitor_proxy.send_event(UserEvent::BackgroundUploadFinished);
             }
@@ -288,11 +290,12 @@ fn main() {
                 ..
             } => {
                 let snap = state_for_loop.progress.snapshot();
-                let is_busy = snap.active
-                    && matches!(
-                        snap.operation.as_str(),
-                        "upload" | "inspect" | "download" | "delete"
-                    );
+                let is_busy = state_for_loop.tasks.has_active()
+                    || (snap.active
+                        && matches!(
+                            snap.operation.as_str(),
+                            "upload" | "inspect" | "download" | "delete" | "migrate"
+                        ));
                 if is_busy {
                     hidden_for_upload = true;
                     window.set_visible(false);
@@ -326,6 +329,7 @@ fn main() {
                 win_tray::TrayCommand::CancelAndExit => {
                     logger::log("TRAY", "User chose Cancel Upload & Exit from tray menu");
                     state_for_loop.progress.request_cancel();
+                    state_for_loop.tasks.cancel_all();
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     if let Some(ref t) = tray {
                         t.remove();

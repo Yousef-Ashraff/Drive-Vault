@@ -1387,21 +1387,28 @@
   #drop-title { font-size: 22px; font-weight: 700; color: var(--text); }
   #drop-sub { font-size: 14.5px; color: var(--text-muted); max-width: 480px; }
 
-  /* ---------- FLOATING PROGRESS CARD ---------- */
-  #progress-card {
+  /* ---------- FLOATING PROGRESS CARDS (MULTITASK STACK) ---------- */
+  #progress-stack {
     position: fixed;
     bottom: 64px;
     left: 24px;
-    width: 370px;
+    width: 380px;
+    max-height: 46vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 10px;
+    z-index: 195;
+  }
+  .progress-card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
     box-shadow: var(--shadow-lg);
-    padding: 14px 16px;
-    z-index: 195;
+    padding: 13px 15px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
   .progress-top {
     display: flex;
@@ -1417,9 +1424,13 @@
     animation: spin 0.75s linear infinite;
     flex-shrink: 0;
   }
-  #progress-card.op-delete .progress-spinner {
+  .progress-card.op-delete .progress-spinner {
     border-color: #fecaca;
     border-top-color: var(--danger);
+  }
+  .progress-card.op-migrate .progress-spinner {
+    border-color: #fef3c7;
+    border-top-color: #d97706;
   }
   @keyframes spin {
     to { transform: rotate(360deg); }
@@ -1457,7 +1468,8 @@
     opacity: 0.6;
     cursor: not-allowed;
   }
-  #progress-card.op-delete .progress-pct { color: var(--danger); }
+  .progress-card.op-delete .progress-pct { color: var(--danger); }
+  .progress-card.op-migrate .progress-pct { color: #b45309; }
   .progress-track {
     width: 100%;
     height: 7px;
@@ -1473,8 +1485,11 @@
     border-radius: 99px;
     transition: width 0.2s ease;
   }
-  #progress-card.op-delete .progress-fill {
+  .progress-card.op-delete .progress-fill {
     background: linear-gradient(90deg, #d93025, #ef4444);
+  }
+  .progress-card.op-migrate .progress-fill {
+    background: linear-gradient(90deg, #d97706, #f59e0b);
   }
   .progress-fill.indeterminate {
     width: 42% !important;
@@ -1742,21 +1757,7 @@
   <div id="drop-sub">Release to upload into Drive Vault</div>
 </div>
 
-<div id="progress-card" class="hidden">
-  <div class="progress-top">
-    <div class="progress-spinner"></div>
-    <div class="progress-title" id="progress-title" dir="auto">Working...</div>
-    <div class="progress-pct" id="progress-pct"></div>
-    <button type="button" class="progress-cancel-btn" id="btn-progress-cancel">Cancel</button>
-  </div>
-  <div class="progress-track">
-    <div class="progress-fill indeterminate" id="progress-fill"></div>
-  </div>
-  <div class="progress-sub">
-    <span class="progress-item" id="progress-item" dir="auto">Preparing...</span>
-    <span id="progress-count"></span>
-  </div>
-</div>
+<div id="progress-stack" class="hidden"></div>
 
 <div id="toast-container"></div>
 
@@ -1783,6 +1784,7 @@
     adminStorage: { is_admin: false, is_super_admin: false, has_default_oauth: false, default_client_id: "", default_client_secret: "" },
     logFile: "",
     accessRules: {},
+    activeTaskCount: 0,
   };
 
   function persistSession() {
@@ -1890,52 +1892,127 @@
   async function api(url, opts = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     if (state.token) headers["X-Auth-Token"] = state.token;
-    const res = await fetch(url, Object.assign({}, opts, { headers }));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      if (res.status === 401 && state.token) {
-        doLogoutLocal();
+    const method = (opts.method || "GET").toUpperCase();
+    const maxAttempts = method === "GET" ? 2 : 1;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(url, Object.assign({}, opts, { headers }));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 401 && state.token) {
+            doLogoutLocal();
+          }
+          throw new Error(data.error || `Request failed (${res.status})`);
+        }
+        return data;
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err && err.message || "");
+        const isTransient = msg.includes("Failed to fetch") || msg.includes("NetworkError");
+        if (attempt < maxAttempts && isTransient) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        throw err;
       }
-      throw new Error(data.error || `Request failed (${res.status})`);
     }
-    return data;
+    throw lastErr || new Error("Request failed");
   }
 
-  // ---------- Live Progress Card ----------
+  // ---------- Live Progress Stack (Multitasking) ----------
   let progressPollTimer = null;
   let progressRefCount = 0;
 
-  function renderProgressCard(p) {
-    const card = $("progress-card");
-    if (!p || !p.active) return;
-    card.classList.remove("hidden", "op-upload", "op-delete", "op-download", "op-inspect");
-    if (p.operation) card.classList.add(`op-${p.operation}`);
-
-    $("progress-title").textContent = p.title || "Working...";
-    $("progress-item").textContent = p.current_item || "Please wait...";
-
-    const cancelBtn = $("btn-progress-cancel");
-    if (cancelBtn) {
-      if (p.cancelling) {
-        cancelBtn.disabled = true;
-        cancelBtn.textContent = "Cancelling...";
-      } else {
-        cancelBtn.disabled = false;
-        cancelBtn.textContent = "Cancel";
-      }
+  function renderProgressStack(tasks) {
+    const stack = $("progress-stack");
+    if (!stack) return;
+    const list = Array.isArray(tasks) ? tasks.filter((t) => t && t.active) : [];
+    state.activeTaskCount = list.length;
+    if (!list.length) {
+      stack.classList.add("hidden");
+      stack.innerHTML = "";
+      return;
     }
+    stack.classList.remove("hidden");
+    const html = list.map((t) => {
+      const op = esc(t.operation || "upload");
+      const title = esc(t.title || "Working...");
+      const item = esc(t.current_item || "Please wait...");
+      const taskId = esc(t.task_id || "");
+      const indet = Boolean(t.indeterminate || !t.total);
+      const pct = Math.max(5, Math.min(100, Number(t.percent) || 0));
+      const pctLabel = indet ? "" : `${pct}%`;
+      const countLabel = indet ? "" : `${t.completed} / ${t.total}`;
+      const fillClass = indet ? "progress-fill indeterminate" : "progress-fill";
+      const fillStyle = indet ? "" : `style="width:${pct}%"`;
+      const cancelDisabled = t.cancelling ? "disabled" : "";
+      const cancelText = t.cancelling ? "Cancelling..." : "Cancel";
+      return `
+        <div class="progress-card op-${op}" data-task-id="${taskId}">
+          <div class="progress-top">
+            <div class="progress-spinner"></div>
+            <div class="progress-title" dir="auto">${title}</div>
+            <div class="progress-pct">${pctLabel}</div>
+            <button type="button" class="progress-cancel-btn" data-cancel-task="${taskId}" ${cancelDisabled}>${cancelText}</button>
+          </div>
+          <div class="progress-track">
+            <div class="${fillClass}" ${fillStyle}></div>
+          </div>
+          <div class="progress-sub">
+            <span class="progress-item" dir="auto">${item}</span>
+            <span>${countLabel}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+    stack.innerHTML = html;
+    stack.querySelectorAll("[data-cancel-task]").forEach((btn) => {
+      btn.onclick = async () => {
+        const taskId = btn.getAttribute("data-cancel-task") || "";
+        btn.disabled = true;
+        btn.textContent = "Cancelling...";
+        try {
+          await fetch("/api/progress/cancel", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(taskId ? { task_id: taskId } : {}),
+          });
+        } catch {}
+      };
+    });
+  }
 
-    const fill = $("progress-fill");
-    if (p.indeterminate || !p.total) {
-      fill.classList.add("indeterminate");
-      $("progress-pct").textContent = "";
-      $("progress-count").textContent = "";
+  function renderProgressCard(p) {
+    if (!p) return;
+    if (Array.isArray(p.tasks) && p.tasks.length > 0) {
+      renderProgressStack(p.tasks);
+    } else if (p.active) {
+      renderProgressStack([p]);
     } else {
-      fill.classList.remove("indeterminate");
-      const pct = Math.max(5, Math.min(100, Number(p.percent) || 0));
-      fill.style.width = `${pct}%`;
-      $("progress-pct").textContent = `${pct}%`;
-      $("progress-count").textContent = `${p.completed} / ${p.total}`;
+      renderProgressStack([]);
+    }
+  }
+
+  async function pollProgressOnce() {
+    try {
+      const res = await fetch("/api/progress");
+      if (!res.ok) return;
+      const p = await res.json();
+      if (p) {
+        renderProgressCard(p);
+        const hasTasks = (Array.isArray(p.tasks) && p.tasks.length > 0) || Boolean(p.active);
+        if (!hasTasks && progressRefCount === 0 && progressPollTimer) {
+          clearInterval(progressPollTimer);
+          progressPollTimer = null;
+        }
+      }
+    } catch {}
+  }
+
+  function ensureProgressPolling() {
+    if (!progressPollTimer) {
+      progressPollTimer = setInterval(pollProgressOnce, 180);
     }
   }
 
@@ -1943,21 +2020,9 @@
     const { operation = "upload", title = "Working...", immediate = true } = opts || {};
     progressRefCount += 1;
 
-    const cancelBtn = $("btn-progress-cancel");
-    if (cancelBtn) {
-      cancelBtn.disabled = false;
-      cancelBtn.textContent = "Cancel";
-      cancelBtn.onclick = async () => {
-        cancelBtn.disabled = true;
-        cancelBtn.textContent = "Cancelling...";
-        try {
-          await fetch("/api/progress/cancel", { method: "POST" });
-        } catch {}
-      };
-    }
-
-    if (immediate) {
-      renderProgressCard({
+    if (immediate && state.activeTaskCount === 0) {
+      renderProgressStack([{
+        task_id: "",
         active: true,
         operation,
         title,
@@ -1966,34 +2031,22 @@
         total: 0,
         percent: 0,
         indeterminate: true,
-      });
+      }]);
     }
 
-    const pollOnce = async () => {
-      try {
-        const res = await fetch("/api/progress");
-        if (!res.ok) return;
-        const p = await res.json();
-        if (p && p.active) {
-          renderProgressCard(p);
-        }
-      } catch {}
-    };
-
-    if (!progressPollTimer) {
-      progressPollTimer = setInterval(pollOnce, 140);
-    }
+    ensureProgressPolling();
 
     try {
       return await fn();
     } finally {
       progressRefCount = Math.max(0, progressRefCount - 1);
-      if (progressRefCount === 0) {
+      await pollProgressOnce();
+      if (progressRefCount === 0 && state.activeTaskCount === 0) {
         if (progressPollTimer) {
           clearInterval(progressPollTimer);
           progressPollTimer = null;
         }
-        $("progress-card").classList.add("hidden");
+        renderProgressStack([]);
       }
     }
   }
@@ -2547,6 +2600,7 @@
     loadRecentSearches();
     loadAdminStorageStatus();
     loadCurrentView();
+    checkPendingUploadQueue();
   }
 
   function doLogoutLocal() {
@@ -2716,42 +2770,100 @@
     `;
   }
 
-  function confirmRemoveGoogleDrive(accountId, driveName) {
+  async function confirmRemoveGoogleDrive(accountId, driveName) {
     closeStoragePopover();
-    openModal({
-      title: "Remove Google Drive Storage",
-      bodyHtml: `
+    let info = null;
+    try {
+      info = await api("/api/admin/storage/inspect-remove", {
+        method: "POST",
+        body: JSON.stringify({ account_id: accountId }),
+      });
+    } catch (err) {
+      showErrorModal("Inspect Storage Error", err.message);
+      return;
+    }
+
+    const fileCount = Number(info.file_count || 0);
+    const usedBytes = Number(info.used_bytes || 0);
+    const otherFree = Number(info.other_free_bytes || 0);
+    const canMigrate = Boolean(info.can_migrate);
+    const strategy = info.strategy || "none";
+    const targets = Array.isArray(info.target_labels) ? info.target_labels : [];
+
+    let bodyHtml = "";
+    let actionLabel = "Remove Storage";
+    let shouldMigrate = false;
+
+    if (fileCount === 0) {
+      bodyHtml = `
         <p style="font-size:13.5px;color:var(--text);line-height:1.55">
           Remove <strong>${esc(driveName)}</strong> from Drive Vault's storage pool?
         </p>
         <p style="font-size:12.5px;color:var(--text-muted);margin-top:8px">
-          For safety, Drive Vault only allows removing a Drive if no files are currently stored on it.
+          This Drive has no files stored in Drive Vault.
         </p>
-        <div id="remove-drive-err" class="alert-box alert-danger hidden" style="margin-top:10px"></div>
-      `,
+      `;
+    } else if (canMigrate) {
+      shouldMigrate = true;
+      actionLabel = "Migrate & Remove";
+      const planText = strategy === "single" && targets[0]
+        ? `All files will be migrated to <strong>${esc(targets[0])}</strong>.`
+        : `Files will be spread across available storages: <strong>${esc(targets.join(", "))}</strong>.`;
+      bodyHtml = `
+        <div class="alert-box alert-warn">
+          <strong>${esc(driveName)}</strong> currently holds <strong>${fileCount}</strong> file(s) (${formatBytesJS(usedBytes)}).
+        </div>
+        <p style="font-size:13.5px;color:var(--text);line-height:1.55;margin-top:8px">
+          Other storages have <strong>${formatBytesJS(otherFree)}</strong> free space. ${planText}
+        </p>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-top:8px">
+          Each file (including videos) is copied, verified by exact byte size &amp; SHA-256 checksum, and switched in the database <em>before</em> the old copy is deleted. You can also continue using the app while it migrates.
+        </p>
+      `;
+    } else {
+      shouldMigrate = false;
+      actionLabel = "Delete Data & Remove";
+      bodyHtml = `
+        <div class="alert-box alert-danger">
+          <strong>Warning: Insufficient Free Space!</strong><br/>
+          <strong>${esc(driveName)}</strong> holds <strong>${fileCount}</strong> file(s) (${formatBytesJS(usedBytes)}), but other storages only have <strong>${formatBytesJS(otherFree)}</strong> free.
+        </div>
+        <p style="font-size:13.5px;color:var(--text);line-height:1.55;margin-top:8px">
+          If you remove this storage account now, its files <strong>cannot be migrated</strong> and will be permanently removed from Drive Vault.
+        </p>
+      `;
+    }
+
+    openModal({
+      title: `Remove ${driveName}`,
+      bodyHtml: `${bodyHtml}<div id="remove-drive-err" class="alert-box alert-danger hidden" style="margin-top:10px"></div>`,
       buttons: [
         { label: "Cancel", cls: "btn-secondary", onClick: closeModal },
         {
-          label: "Remove Storage",
-          cls: "btn-danger",
+          label: actionLabel,
+          cls: shouldMigrate ? "btn-primary" : "btn-danger",
           onClick: async (btn) => {
             const errEl = $("remove-drive-err");
             errEl.classList.add("hidden");
             btn.disabled = true;
-            btn.textContent = "Removing...";
+            closeModal();
             try {
-              const res = await api("/api/admin/storage/remove-gdrive", {
-                method: "POST",
-                body: JSON.stringify({ account_id: accountId }),
-              });
-              closeModal();
-              showToast(res.message || "Google Drive storage removed.", "success");
+              const res = await withProgress(
+                { operation: shouldMigrate ? "migrate" : "delete", title: shouldMigrate ? `Migrating & removing ${driveName}...` : `Removing ${driveName}...`, immediate: true },
+                () => api("/api/admin/storage/migrate-remove", {
+                  method: "POST",
+                  body: JSON.stringify({ account_id: accountId, migrate: shouldMigrate }),
+                })
+              );
+              if (res && res.cancelled) {
+                showToast(res.message || "Migration cancelled. Source Drive kept intact.", "info");
+              } else {
+                showToast(res.message || "Google Drive storage removed.", "success");
+              }
               await loadStorageUsage();
+              await loadCurrentView();
             } catch (err) {
-              errEl.textContent = err.message;
-              errEl.classList.remove("hidden");
-              btn.disabled = false;
-              btn.textContent = "Remove Storage";
+              showErrorModal("Remove Storage Error", err.message);
             }
           },
         },
@@ -2870,7 +2982,6 @@
               closeModal();
               showToast(res.message || "New Google Drive storage connected!", "success");
               await syncFromGoogleDriveInBackground();
-              checkPendingUploadQueue();
               await loadStorageUsage();
               if (lastStorageUsage) {
                 renderStoragePopover(lastStorageUsage);
@@ -3624,11 +3735,109 @@
     </div>`;
   }
 
+  async function checkPendingDownloadQueue() {
+    if (!state.token) return;
+    try {
+      const dq = await api("/api/download/queue");
+      if (!dq || !dq.has_pending) return;
+      openModal({
+        title: "Interrupted Download Found",
+        bodyHtml: `
+          <div class="alert-box alert-warn">
+            Your previous download of <strong dir="auto">${esc(dq.target_path)}</strong> was interrupted (<strong>${dq.completed_count}/${dq.total_files}</strong> file(s) finished).
+          </div>
+          <p style="font-size:13.5px;color:var(--text-muted)">
+            Destination: <code>${esc(dq.dest_dir)}</code><br/>
+            Any partial <code>.part</code> files are not saved as completed videos/files. You can dismiss this notice and re-download from Drive Vault whenever ready.
+          </p>
+        `,
+        buttons: [
+          {
+            label: "Dismiss",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                await api("/api/download/queue/discard", { method: "POST" });
+                showToast("Download notice cleared.", "info");
+              } catch {}
+            },
+          },
+        ],
+      });
+    } catch {}
+  }
+
+  async function checkPendingMigrationQueue() {
+    if (!state.token) return;
+    try {
+      const mq = await api("/api/migration/queue");
+      if (!mq || !mq.has_pending) {
+        await checkPendingDownloadQueue();
+        return;
+      }
+      openModal({
+        title: "Interrupted Storage Migration Found",
+        bodyHtml: `
+          <div class="alert-box alert-warn">
+            The previous migration of <strong>${esc(mq.source_label)}</strong> was interrupted (<strong>${mq.completed_count}/${mq.total_files}</strong> file(s) verified &amp; moved).
+          </div>
+          <p style="font-size:13.5px;color:var(--text-muted)">
+            Resuming will continue copying, verifying SHA-256 &amp; exact byte size, and switching the remaining files before removing the source Drive. Cancelling keeps all already-migrated files safe and leaves the source Drive connected.
+          </p>
+        `,
+        buttons: [
+          {
+            label: "Cancel Migration",
+            cls: "btn-secondary",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                await api("/api/migration/queue/discard", { method: "POST" });
+                showToast("Migration cancelled. Source Drive remains connected.", "info");
+              } catch (err) {
+                showErrorModal("Migration Error", err.message);
+              }
+            },
+          },
+          {
+            label: "Resume Migration",
+            cls: "btn-primary",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                const res = await withProgress(
+                  { operation: "migrate", title: `Resuming migration of ${mq.source_label}...`, immediate: true },
+                  () => api("/api/migration/queue/resume", { method: "POST" })
+                );
+                if (res && res.cancelled) {
+                  showToast(res.message || "Migration cancelled.", "info");
+                } else {
+                  showToast(res.message || "Migration finished.", "success");
+                }
+                await loadStorageUsage();
+                await loadCurrentView();
+              } catch (err) {
+                showErrorModal("Resume Migration Error", err.message);
+              }
+            },
+          },
+        ],
+      });
+    } catch {}
+  }
+
   async function checkPendingDeleteQueue() {
     if (!state.token) return;
     try {
       const dq = await api("/api/delete/queue");
-      if (!dq || !dq.has_pending) return;
+      if (!dq || !dq.has_pending) {
+        await checkPendingMigrationQueue();
+        return;
+      }
       const trashedNote = dq.trashed_count > 0
         ? `<strong>${dq.trashed_count}</strong> file(s) were moved to Google Drive Trash before interruption.`
         : `No files were permanently removed yet.`;
@@ -3769,7 +3978,10 @@
 
   async function softRefresh(silent = false) {
     if (!state.token) return;
-    const syncRes = await syncFromGoogleDrive();
+    let syncRes = null;
+    if (state.activeTaskCount === 0) {
+      syncRes = await syncFromGoogleDrive();
+    }
     await loadCurrentView();
     if (state.selectedMetaPath && !$("meta-drawer").classList.contains("hidden")) {
       try {
@@ -3780,7 +3992,9 @@
       }
     }
     if (!silent) {
-      if (syncRes && ((syncRes.synced_folders || 0) > 0 || (syncRes.synced_files || 0) > 0)) {
+      if (state.activeTaskCount > 0) {
+        showToast("View refreshed (background tasks still running).", "info");
+      } else if (syncRes && ((syncRes.synced_folders || 0) > 0 || (syncRes.synced_files || 0) > 0)) {
         showToast(syncRes.message, "success");
       } else {
         showToast("Refreshed & synced with Google Drive.", "info");

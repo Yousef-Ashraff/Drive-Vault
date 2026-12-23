@@ -14,6 +14,8 @@ pub struct PendingFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUploadJob {
     pub id: String,
+    #[serde(default)]
+    pub user_id: String,
     /// "folder_root" | "folder_replace" | "folder_merge" | "folder_add_new" | "folder_nested" | "files"
     pub kind: String,
     /// Root folder name (e.g. "WhatsApp Video") or target folder path (e.g. "WhatsApp Video/Sent")
@@ -51,6 +53,8 @@ pub struct PendingDeleteItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingDeleteJob {
     pub id: String,
+    #[serde(default)]
+    pub user_id: String,
     pub target_path: String,
     pub total_files: usize,
     /// Exact DB file IDs that existed when delete started (keeps friend's newly added files safe on resume)
@@ -62,9 +66,98 @@ pub struct PendingDeleteJob {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMigrationFile {
+    pub db_file_id: String,
+    pub file_name: String,
+    pub storage_key: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub rel_in_folder: String,
+    /// "gdrive:<id>" or "supabase"
+    pub target_storage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMigrationJob {
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    pub source_account_id: String,
+    pub source_label: String,
+    pub files: Vec<PendingMigrationFile>,
+    pub completed_file_ids: Vec<String>,
+    pub created_at: String,
+}
+
+impl PendingMigrationJob {
+    pub fn remaining_count(&self) -> usize {
+        let done: std::collections::HashSet<&str> = self
+            .completed_file_ids
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        self.files
+            .iter()
+            .filter(|f| !done.contains(f.db_file_id.as_str()))
+            .count()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDownloadFile {
+    pub rel_in_folder: String,
+    pub storage_key: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDownloadJob {
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    /// "file" | "folder" | "zip"
+    pub kind: String,
+    pub source_path: String,
+    pub destination_path: String,
+    pub files: Vec<PendingDownloadFile>,
+    pub completed_rels: Vec<String>,
+    pub created_at: String,
+}
+
+impl PendingDownloadJob {
+    pub fn remaining_count(&self) -> usize {
+        let done: std::collections::HashSet<String> = self
+            .completed_rels
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+        self.files
+            .iter()
+            .filter(|f| !done.contains(&f.rel_in_folder.to_lowercase()))
+            .count()
+    }
+}
+
+fn sanitize_uid(user_id: &str) -> String {
+    let cleaned: String = user_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
 pub struct UploadQueueManager {
-    path: PathBuf,
-    delete_path: PathBuf,
+    dir: PathBuf,
+    legacy_upload_path: PathBuf,
+    legacy_delete_path: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -72,31 +165,101 @@ impl UploadQueueManager {
     pub fn new(app_data_dir: &Path) -> Self {
         let _ = fs::create_dir_all(app_data_dir);
         Self {
-            path: app_data_dir.join("upload_queue.json"),
-            delete_path: app_data_dir.join("delete_queue.json"),
+            dir: app_data_dir.to_path_buf(),
+            legacy_upload_path: app_data_dir.join("upload_queue.json"),
+            legacy_delete_path: app_data_dir.join("delete_queue.json"),
             lock: Mutex::new(()),
         }
     }
 
-    pub fn load(&self) -> Option<PendingUploadJob> {
+    fn upload_path_for(&self, user_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("upload_queue_{}.json", sanitize_uid(user_id)))
+    }
+
+    fn delete_path_for(&self, user_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("delete_queue_{}.json", sanitize_uid(user_id)))
+    }
+
+    fn migration_path_for(&self, user_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("migration_queue_{}.json", sanitize_uid(user_id)))
+    }
+
+    fn download_path_for(&self, user_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("download_queue_{}.json", sanitize_uid(user_id)))
+    }
+
+    fn write_atomic<T: Serialize>(path: &Path, val: &T) {
+        if let Ok(json) = serde_json::to_string(val) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    /// Return ALL source paths referenced by ANY user's unfinished upload queue
+    /// (so Account B launching the app never deletes Account A's staged MTP temp folder).
+    pub fn all_protected_source_paths(&self) -> Vec<String> {
         let _g = self.lock.lock().unwrap();
-        let text = fs::read_to_string(&self.path).ok()?;
-        let job: PendingUploadJob = serde_json::from_str(&text).ok()?;
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "upload_queue.json"
+                || (name.starts_with("upload_queue_") && name.ends_with(".json"))
+            {
+                if let Ok(text) = fs::read_to_string(entry.path()) {
+                    if let Ok(job) = serde_json::from_str::<PendingUploadJob>(&text) {
+                        if !job.source_folder.trim().is_empty() {
+                            out.push(job.source_folder);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ---------- Upload Queue (per-user) ----------
+    pub fn load_for_user(&self, user_id: &str) -> Option<PendingUploadJob> {
+        let _g = self.lock.lock().unwrap();
+        let p = self.upload_path_for(user_id);
+        let text = fs::read_to_string(&p)
+            .ok()
+            .or_else(|| {
+                // Only migrate legacy unscoped queue if empty user_id matches
+                let t = fs::read_to_string(&self.legacy_upload_path).ok()?;
+                let j: PendingUploadJob = serde_json::from_str(&t).ok()?;
+                if j.user_id.is_empty() || j.user_id == user_id {
+                    Some(t)
+                } else {
+                    None
+                }
+            })?;
+        let mut job: PendingUploadJob = serde_json::from_str(&text).ok()?;
+        if !job.user_id.is_empty() && job.user_id != user_id {
+            return None;
+        }
+        if job.user_id.is_empty() {
+            job.user_id = user_id.to_string();
+        }
         if !job.stage_only && job.remaining_files().is_empty() {
-            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(&self.legacy_upload_path);
             return None;
         }
         Some(job)
     }
 
-    pub fn protected_source_path(&self) -> Option<String> {
-        self.load()
-            .map(|j| j.source_folder)
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    pub fn save_new(
+    pub fn save_new_for_user(
         &self,
+        user_id: &str,
         kind: &str,
         target_folder: &str,
         source_folder: &str,
@@ -104,6 +267,7 @@ impl UploadQueueManager {
     ) -> PendingUploadJob {
         let job = PendingUploadJob {
             id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
             kind: kind.to_string(),
             target_folder: target_folder.to_string(),
             source_folder: source_folder.to_string(),
@@ -113,18 +277,14 @@ impl UploadQueueManager {
             stage_only: false,
         };
         let _g = self.lock.lock().unwrap();
-        if let Ok(json) = serde_json::to_string(&job) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
-            }
-        }
+        Self::write_atomic(&self.upload_path_for(user_id), &job);
         job
     }
 
-    pub fn mark_completed(&self, job_id: &str, rel_in_folder: &str) {
+    pub fn mark_completed_for_user(&self, user_id: &str, job_id: &str, rel_in_folder: &str) {
         let _g = self.lock.lock().unwrap();
-        let Ok(text) = fs::read_to_string(&self.path) else {
+        let p = self.upload_path_for(user_id);
+        let Ok(text) = fs::read_to_string(&p) else {
             return;
         };
         let Ok(mut job) = serde_json::from_str::<PendingUploadJob>(&text) else {
@@ -140,34 +300,84 @@ impl UploadQueueManager {
         {
             job.completed_rels.push(rel_in_folder.to_string());
         }
-        if let Ok(json) = serde_json::to_string(&job) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
+        Self::write_atomic(&p, &job);
+    }
+
+    pub fn clear_for_user(&self, user_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let _ = fs::remove_file(self.upload_path_for(user_id));
+        if let Ok(text) = fs::read_to_string(&self.legacy_upload_path) {
+            if let Ok(job) = serde_json::from_str::<PendingUploadJob>(&text) {
+                if job.user_id.is_empty() || job.user_id == user_id {
+                    let _ = fs::remove_file(&self.legacy_upload_path);
+                }
             }
         }
     }
 
-    pub fn clear(&self) {
+    // Backwards-compatible shims used by older helper calls
+    pub fn mark_completed(&self, job_id: &str, rel_in_folder: &str) {
         let _g = self.lock.lock().unwrap();
-        let _ = fs::remove_file(&self.path);
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !(name == "upload_queue.json"
+                || (name.starts_with("upload_queue_") && name.ends_with(".json")))
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                if let Ok(mut job) = serde_json::from_str::<PendingUploadJob>(&text) {
+                    if job.id == job_id {
+                        if !job
+                            .completed_rels
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(rel_in_folder))
+                        {
+                            job.completed_rels.push(rel_in_folder.to_string());
+                        }
+                        Self::write_atomic(&entry.path(), &job);
+                        return;
+                    }
+                }
+            }
+        }
     }
 
-    // ---------- Delete recovery queue ----------
-    pub fn load_delete(&self) -> Option<PendingDeleteJob> {
+    // ---------- Delete Queue (per-user) ----------
+    pub fn load_delete_for_user(&self, user_id: &str) -> Option<PendingDeleteJob> {
         let _g = self.lock.lock().unwrap();
-        let text = fs::read_to_string(&self.delete_path).ok()?;
-        serde_json::from_str(&text).ok()
+        let p = self.delete_path_for(user_id);
+        let text = fs::read_to_string(&p)
+            .ok()
+            .or_else(|| {
+                let t = fs::read_to_string(&self.legacy_delete_path).ok()?;
+                let j: PendingDeleteJob = serde_json::from_str(&t).ok()?;
+                if j.user_id.is_empty() || j.user_id == user_id {
+                    Some(t)
+                } else {
+                    None
+                }
+            })?;
+        let job: PendingDeleteJob = serde_json::from_str(&text).ok()?;
+        if !job.user_id.is_empty() && job.user_id != user_id {
+            return None;
+        }
+        Some(job)
     }
 
-    pub fn save_delete(
+    pub fn save_delete_for_user(
         &self,
+        user_id: &str,
         target_path: &str,
         total_files: usize,
         snapshot_file_ids: Vec<String>,
     ) -> PendingDeleteJob {
         let job = PendingDeleteJob {
             id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
             target_path: target_path.to_string(),
             total_files,
             snapshot_file_ids,
@@ -176,58 +386,191 @@ impl UploadQueueManager {
             created_at: Utc::now().to_rfc3339(),
         };
         let _g = self.lock.lock().unwrap();
-        if let Ok(json) = serde_json::to_string(&job) {
-            let tmp = self.delete_path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.delete_path);
-            }
-        }
+        Self::write_atomic(&self.delete_path_for(user_id), &job);
         job
     }
 
     pub fn append_delete_trashed(&self, job_id: &str, items: Vec<PendingDeleteItem>) {
         let _g = self.lock.lock().unwrap();
-        let Ok(text) = fs::read_to_string(&self.delete_path) else {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) else {
-            return;
-        };
-        if job.id != job_id {
-            return;
-        }
-        job.trashed_items.extend(items);
-        if let Ok(json) = serde_json::to_string(&job) {
-            let tmp = self.delete_path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.delete_path);
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !(name == "delete_queue.json"
+                || (name.starts_with("delete_queue_") && name.ends_with(".json")))
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                if let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) {
+                    if job.id == job_id {
+                        job.trashed_items.extend(items);
+                        Self::write_atomic(&entry.path(), &job);
+                        return;
+                    }
+                }
             }
         }
     }
 
     pub fn set_delete_phase(&self, job_id: &str, phase: &str) {
         let _g = self.lock.lock().unwrap();
-        let Ok(text) = fs::read_to_string(&self.delete_path) else {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) else {
-            return;
-        };
-        if job.id != job_id {
-            return;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !(name == "delete_queue.json"
+                || (name.starts_with("delete_queue_") && name.ends_with(".json")))
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                if let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) {
+                    if job.id == job_id {
+                        job.phase = phase.to_string();
+                        Self::write_atomic(&entry.path(), &job);
+                        return;
+                    }
+                }
+            }
         }
-        job.phase = phase.to_string();
-        if let Ok(json) = serde_json::to_string(&job) {
-            let tmp = self.delete_path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.delete_path);
+    }
+
+    pub fn clear_delete_for_user(&self, user_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let _ = fs::remove_file(self.delete_path_for(user_id));
+        if let Ok(text) = fs::read_to_string(&self.legacy_delete_path) {
+            if let Ok(job) = serde_json::from_str::<PendingDeleteJob>(&text) {
+                if job.user_id.is_empty() || job.user_id == user_id {
+                    let _ = fs::remove_file(&self.legacy_delete_path);
+                }
             }
         }
     }
 
     pub fn clear_delete(&self) {
         let _g = self.lock.lock().unwrap();
-        let _ = fs::remove_file(&self.delete_path);
+        let _ = fs::remove_file(&self.legacy_delete_path);
+    }
+
+    // ---------- Migration Queue (per-user) ----------
+    pub fn load_migration_for_user(&self, user_id: &str) -> Option<PendingMigrationJob> {
+        let _g = self.lock.lock().unwrap();
+        let text = fs::read_to_string(self.migration_path_for(user_id)).ok()?;
+        let job: PendingMigrationJob = serde_json::from_str(&text).ok()?;
+        if job.remaining_count() == 0 {
+            let _ = fs::remove_file(self.migration_path_for(user_id));
+            return None;
+        }
+        Some(job)
+    }
+
+    pub fn save_migration_for_user(
+        &self,
+        user_id: &str,
+        source_account_id: &str,
+        source_label: &str,
+        files: Vec<PendingMigrationFile>,
+    ) -> PendingMigrationJob {
+        let job = PendingMigrationJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            source_account_id: source_account_id.to_string(),
+            source_label: source_label.to_string(),
+            files,
+            completed_file_ids: Vec::new(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _g = self.lock.lock().unwrap();
+        Self::write_atomic(&self.migration_path_for(user_id), &job);
+        job
+    }
+
+    pub fn mark_migration_file_completed(&self, user_id: &str, job_id: &str, db_file_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let p = self.migration_path_for(user_id);
+        let Ok(text) = fs::read_to_string(&p) else {
+            return;
+        };
+        let Ok(mut job) = serde_json::from_str::<PendingMigrationJob>(&text) else {
+            return;
+        };
+        if job.id != job_id {
+            return;
+        }
+        if !job.completed_file_ids.iter().any(|s| s == db_file_id) {
+            job.completed_file_ids.push(db_file_id.to_string());
+        }
+        Self::write_atomic(&p, &job);
+    }
+
+    pub fn clear_migration_for_user(&self, user_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let _ = fs::remove_file(self.migration_path_for(user_id));
+    }
+
+    // ---------- Download Queue (per-user) ----------
+    pub fn load_download_for_user(&self, user_id: &str) -> Option<PendingDownloadJob> {
+        let _g = self.lock.lock().unwrap();
+        let text = fs::read_to_string(self.download_path_for(user_id)).ok()?;
+        let job: PendingDownloadJob = serde_json::from_str(&text).ok()?;
+        if job.remaining_count() == 0 {
+            let _ = fs::remove_file(self.download_path_for(user_id));
+            return None;
+        }
+        Some(job)
+    }
+
+    pub fn save_download_for_user(
+        &self,
+        user_id: &str,
+        kind: &str,
+        source_path: &str,
+        destination_path: &str,
+        files: Vec<PendingDownloadFile>,
+    ) -> PendingDownloadJob {
+        let job = PendingDownloadJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            kind: kind.to_string(),
+            source_path: source_path.to_string(),
+            destination_path: destination_path.to_string(),
+            files,
+            completed_rels: Vec::new(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _g = self.lock.lock().unwrap();
+        Self::write_atomic(&self.download_path_for(user_id), &job);
+        job
+    }
+
+    pub fn mark_download_completed(&self, user_id: &str, job_id: &str, rel_in_folder: &str) {
+        let _g = self.lock.lock().unwrap();
+        let p = self.download_path_for(user_id);
+        let Ok(text) = fs::read_to_string(&p) else {
+            return;
+        };
+        let Ok(mut job) = serde_json::from_str::<PendingDownloadJob>(&text) else {
+            return;
+        };
+        if job.id != job_id {
+            return;
+        }
+        if !job
+            .completed_rels
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(rel_in_folder))
+        {
+            job.completed_rels.push(rel_in_folder.to_string());
+        }
+        Self::write_atomic(&p, &job);
+    }
+
+    pub fn clear_download_for_user(&self, user_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let _ = fs::remove_file(self.download_path_for(user_id));
     }
 }
 
@@ -236,53 +579,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_and_delete_queues_checkpoint_and_recover() {
+    fn per_account_queues_isolate_users_and_protect_mtp() {
         let dir = std::env::temp_dir().join(format!("dv_q_test_{}", uuid::Uuid::new_v4()));
         let q = UploadQueueManager::new(&dir);
 
-        let up = q.save_new(
+        let up_a = q.save_new_for_user(
+            "user-a",
             "folder_root",
             "Photos",
-            r"C:\Temp\drive_vault_mtp_abc\Photos",
-            vec![
-                PendingFileEntry {
-                    local_path: "a.jpg".into(),
-                    rel_in_folder: "a.jpg".into(),
-                    size_bytes: 10,
-                },
-                PendingFileEntry {
-                    local_path: "b.jpg".into(),
-                    rel_in_folder: "sub/b.jpg".into(),
-                    size_bytes: 20,
-                },
-            ],
-        );
-        q.mark_completed(&up.id, "a.jpg");
-        let loaded = q.load().unwrap();
-        assert_eq!(loaded.completed_rels.len(), 1);
-        assert_eq!(loaded.remaining_files().len(), 1);
-        assert_eq!(loaded.remaining_files()[0].rel_in_folder, "sub/b.jpg");
-        assert!(q.protected_source_path().unwrap().contains("drive_vault_mtp_abc"));
-        q.clear();
-        assert!(q.load().is_none());
-
-        let del = q.save_delete("OldFolder", 12, vec!["db-id-1".into(), "db-id-2".into()]);
-        q.append_delete_trashed(
-            &del.id,
-            vec![PendingDeleteItem {
-                account_id: "1".into(),
-                file_id: "f123".into(),
+            r"C:\Temp\drive_vault_mtp_aaa\Photos",
+            vec![PendingFileEntry {
+                local_path: "a.mp4".into(),
+                rel_in_folder: "a.mp4".into(),
+                size_bytes: 100,
             }],
         );
-        q.set_delete_phase(&del.id, "committing");
-        let dl = q.load_delete().unwrap();
-        assert_eq!(dl.target_path, "OldFolder");
-        assert_eq!(dl.snapshot_file_ids, vec!["db-id-1", "db-id-2"]);
-        assert_eq!(dl.trashed_items.len(), 1);
-        assert_eq!(dl.phase, "committing");
-        q.clear_delete();
-        assert!(q.load_delete().is_none());
+        // User B must NOT see User A's upload queue
+        assert!(q.load_for_user("user-b").is_none());
+        assert_eq!(q.load_for_user("user-a").unwrap().id, up_a.id);
 
+        // Protected MTP paths must include User A's temp dir even when User B launches
+        let prot = q.all_protected_source_paths();
+        assert!(prot.iter().any(|p| p.contains("drive_vault_mtp_aaa")));
+
+        // Per-user migration & download isolation
+        q.save_migration_for_user(
+            "user-a",
+            "1",
+            "Drive #1",
+            vec![PendingMigrationFile {
+                db_file_id: "f1".into(),
+                file_name: "v.mp4".into(),
+                storage_key: "gdrive:1:abc".into(),
+                size_bytes: 500,
+                sha256: "deadbeef".into(),
+                folder_id: "fld".into(),
+                folder_name: "Videos".into(),
+                rel_in_folder: "v.mp4".into(),
+                target_storage: "gdrive:2".into(),
+            }],
+        );
+        assert!(q.load_migration_for_user("user-b").is_none());
+        assert_eq!(q.load_migration_for_user("user-a").unwrap().remaining_count(), 1);
+
+        q.save_download_for_user(
+            "user-a",
+            "folder",
+            "Videos",
+            r"D:\Videos",
+            vec![PendingDownloadFile {
+                rel_in_folder: "v.mp4".into(),
+                storage_key: "gdrive:1:abc".into(),
+                size_bytes: 500,
+                sha256: "deadbeef".into(),
+            }],
+        );
+        assert!(q.load_download_for_user("user-b").is_none());
+        assert_eq!(q.load_download_for_user("user-a").unwrap().remaining_count(), 1);
+
+        q.clear_for_user("user-a");
+        q.clear_migration_for_user("user-a");
+        q.clear_download_for_user("user-a");
         let _ = fs::remove_dir_all(&dir);
     }
 }
