@@ -1676,6 +1676,19 @@ impl SupabaseBackend {
                                         "Google Drive did not return a file ID.".into(),
                                     )
                                 })?;
+                            // Zero-overhead integrity check: verify Google Drive's reported final byte size
+                            if let Some(remote_sz) = put_json
+                                .get("size")
+                                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                            {
+                                if remote_sz != file_size {
+                                    let bad_key = format!("gdrive:{account_id}:{file_id}");
+                                    let _ = self.storage_delete_keys(token, &[bad_key]);
+                                    return Err(UploadAttemptError::Transient(format!(
+                                        "Upload integrity mismatch for '{file_name}': expected {file_size} bytes, Google Drive stored {remote_sz} bytes. Retrying full file..."
+                                    )));
+                                }
+                            }
                             return Ok(format!("gdrive:{account_id}:{file_id}"));
                         }
                         if put_status == 308 {
@@ -2651,8 +2664,14 @@ impl SupabaseBackend {
             }
             progress.step(idx, total, format!("Downloading & verifying '{}'...", mf.file_name));
             let live_tok = self.fresh_token(token);
-            let bytes = self.storage_download_bytes(&live_tok, &mf.storage_key)?;
-            Self::verify_bytes_integrity(&bytes, mf.size_bytes, &mf.sha256, &mf.file_name)?;
+            let bytes = self.download_and_verify_with_retry(
+                &live_tok,
+                &mf.storage_key,
+                mf.size_bytes,
+                &mf.sha256,
+                &mf.file_name,
+                progress,
+            )?;
 
             if progress.is_cancelled() {
                 cancelled = true;
@@ -5946,6 +5965,56 @@ impl SupabaseBackend {
         })
     }
 
+    /// Download full object and verify exact byte size + SHA-256.
+    /// Automatically redoes the entire file download up to 2 times (3 total attempts) on mismatch or hiccup.
+    fn download_and_verify_with_retry(
+        &self,
+        token: &str,
+        storage_key: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+        file_name: &str,
+        progress: &ProgressTracker,
+    ) -> Result<Vec<u8>, String> {
+        const MAX_FULL_RETRIES: usize = 2;
+        let mut last_err = String::new();
+        for attempt in 0..=MAX_FULL_RETRIES {
+            if progress.is_cancelled() {
+                return Err(CANCELLED_ERR.to_string());
+            }
+            if attempt > 0 {
+                progress.step(
+                    0,
+                    0,
+                    format!(
+                        "Integrity retry {attempt}/{MAX_FULL_RETRIES} for '{file_name}'..."
+                    ),
+                );
+                if progress.sleep_cancelable(1u64 << (attempt - 1)) {
+                    return Err(CANCELLED_ERR.to_string());
+                }
+            }
+            match self.storage_download_bytes(token, storage_key) {
+                Ok(bytes) => {
+                    match Self::verify_bytes_integrity(
+                        &bytes,
+                        expected_size,
+                        expected_sha256,
+                        file_name,
+                    ) {
+                        Ok(()) => return Ok(bytes),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(format!(
+            "{last_err} (failed after {} full attempts)",
+            MAX_FULL_RETRIES + 1
+        ))
+    }
+
     // ---------- Download ----------
     pub fn download_file_to(
         &self,
@@ -5965,8 +6034,14 @@ impl SupabaseBackend {
         );
         progress.step(0, 0, &file.name);
 
-        let bytes = self.storage_download_bytes(token, &file.storage_key)?;
-        Self::verify_bytes_integrity(&bytes, file.size_bytes.max(0) as u64, &file.sha256, &file.name)?;
+        let bytes = self.download_and_verify_with_retry(
+            token,
+            &file.storage_key,
+            file.size_bytes.max(0) as u64,
+            &file.sha256,
+            &file.name,
+            progress,
+        )?;
         if let Some(parent) = destination_file.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create destination dir: {e}"))?;
@@ -6114,8 +6189,14 @@ impl SupabaseBackend {
                 return Err(CANCELLED_ERR.to_string());
             }
             progress.step(idx, total, &f.name);
-            let bytes = self.storage_download_bytes(token, &f.storage_key)?;
-            Self::verify_bytes_integrity(&bytes, f.size_bytes.max(0) as u64, &f.sha256, &f.name)?;
+            let bytes = self.download_and_verify_with_retry(
+                token,
+                &f.storage_key,
+                f.size_bytes.max(0) as u64,
+                &f.sha256,
+                &f.name,
+                progress,
+            )?;
             let out_path = dest_root.join(&f.relative_in_folder);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)
