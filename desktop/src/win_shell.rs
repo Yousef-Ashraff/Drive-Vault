@@ -248,7 +248,7 @@ mod imp {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IStream,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC,
-        TYMED_HGLOBAL,
+        STATFLAG_NONAME, STATSTG, TYMED_HGLOBAL,
     };
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -518,7 +518,15 @@ mod imp {
                     last_report = std::time::Instant::now();
                 }
             }
-            if hr.is_err() || hr == S_FALSE || read == 0 {
+            if hr.is_err() {
+                drop(out);
+                let _ = fs::remove_file(dest_file);
+                return Err(format!(
+                    "Device disconnected while copying '{label}' (code 0x{:08X}). Partial temp file removed — please plug the same phone back in to resume.",
+                    hr.0 as u32
+                ));
+            }
+            if hr == S_FALSE || read == 0 {
                 break;
             }
         }
@@ -626,38 +634,149 @@ mod imp {
         Ok(())
     }
 
+    fn get_item_size_bytes(item: &IShellItem) -> u64 {
+        if let Some(fs_p) = unsafe { get_item_fs_path(item) } {
+            return fs::metadata(&fs_p).map(|m| m.len()).unwrap_or(0);
+        }
+        let Ok(stream) = (unsafe { item.BindToHandler::<_, IStream>(None, &BHID_Stream) }) else {
+            return 0;
+        };
+        let mut stg = STATSTG::default();
+        if unsafe { stream.Stat(&mut stg, STATFLAG_NONAME) }.is_ok() {
+            stg.cbSize
+        } else {
+            0
+        }
+    }
+
+    fn prescan_shell_item(
+        item: &IShellItem,
+        total_bytes: &mut u64,
+        largest_file_bytes: &mut u64,
+        file_count: &mut usize,
+        depth: usize,
+        progress: &ProgressTracker,
+    ) {
+        if depth > 16 || progress.is_cancelled() {
+            return;
+        }
+        if !unsafe { is_item_folder(item) } {
+            let sz = get_item_size_bytes(item);
+            *total_bytes = total_bytes.saturating_add(sz);
+            if sz > *largest_file_bytes {
+                *largest_file_bytes = sz;
+            }
+            *file_count += 1;
+            return;
+        }
+        let Ok(enumerator) =
+            (unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) })
+        else {
+            return;
+        };
+        loop {
+            if progress.is_cancelled() {
+                break;
+            }
+            let mut fetched = 0u32;
+            let mut arr: [Option<IShellItem>; 1] = [None];
+            let hr = unsafe { enumerator.Next(&mut arr, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(child) = arr[0].take() else {
+                break;
+            };
+            prescan_shell_item(
+                &child,
+                total_bytes,
+                largest_file_bytes,
+                file_count,
+                depth + 1,
+                progress,
+            );
+            if (*file_count).is_multiple_of(20) && *file_count > 0 {
+                progress.step(
+                    0,
+                    0,
+                    format!(
+                        "Scanning device folder... {} file(s) ({})",
+                        *file_count,
+                        format_mb(*total_bytes)
+                    ),
+                );
+            }
+        }
+    }
+
     fn stage_shell_item(
         item: &IShellItem,
         progress: &ProgressTracker,
     ) -> Result<PickedFolder, String> {
         let name = sanitize_filename(&unsafe { get_item_display_name(item) });
         let device_id = unsafe { get_item_parsing_path(item) }.unwrap_or_default();
-        let drives = list_writable_fixed_drives();
-        // Estimate best staging drive (fallback to D:, E:, etc. when C: is tight)
-        let plan = select_staging_plan_from_drives(&drives, 0, 0)?;
-        let temp_root = plan
-            .base_dir
-            .join(format!("{TEMP_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
-        let staged_path = temp_root.join(&name);
 
         progress.start(
             "inspect",
             format!("Copying '{name}' from device..."),
             0,
         );
-        progress.step(
+        progress.step(0, 0, "Scanning folder size & picking best staging drive...");
+
+        let mut scan_total = 0u64;
+        let mut scan_largest = 0u64;
+        let mut scan_count = 0usize;
+        prescan_shell_item(
+            item,
+            &mut scan_total,
+            &mut scan_largest,
+            &mut scan_count,
             0,
-            0,
-            format!(
-                "Staging to {}:\\ ({} free) — keep device plugged in...",
-                plan.drive_letter,
-                fmt_gb(plan.free_bytes)
-            ),
+            progress,
         );
+        if progress.is_cancelled() {
+            progress.finish();
+            return Err(crate::supabase::CANCELLED_ERR.to_string());
+        }
+
+        let drives = list_writable_fixed_drives();
+        let plan = match select_staging_plan_from_drives(&drives, scan_total, scan_largest) {
+            Ok(p) => p,
+            Err(e) => {
+                progress.finish();
+                return Err(e);
+            }
+        };
+
+        let temp_root = plan
+            .base_dir
+            .join(format!("{TEMP_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
+        let staged_path = temp_root.join(&name);
+
+        let tier_label = match plan.tier {
+            StagingTier::Tier1WholeFolder => format!(
+                "Tier 1 (whole folder, {}) on {}:\\ — keep phone plugged in until staging finishes",
+                fmt_gb(scan_total),
+                plan.drive_letter
+            ),
+            StagingTier::Tier2MaximizedBatch => format!(
+                "Tier 2 (low space — batch up to {}) on {}:\\ — keep phone plugged in until upload finishes",
+                fmt_gb(plan.usable_bytes),
+                plan.drive_letter
+            ),
+            StagingTier::Tier3SingleFileLowSpace => format!(
+                "Tier 3 (very low space — 1-by-1 mode, largest {}) on {}:\\ — keep phone plugged in until finished",
+                fmt_gb(scan_largest),
+                plan.drive_letter
+            ),
+        };
+        progress.step(0, 0, &tier_label);
         log(
             "MTP",
             &format!(
-                "Staging virtual folder '{name}' (device_id='{device_id}') into '{}' [tier={:?}, drive={}:, free={}]",
+                "Staging virtual folder '{name}' ({scan_count} files, total={}, largest={}, device_id='{device_id}') into '{}' [tier={:?}, drive={}:, free={}]",
+                fmt_gb(scan_total),
+                fmt_gb(scan_largest),
                 staged_path.display(),
                 plan.tier,
                 plan.drive_letter,
