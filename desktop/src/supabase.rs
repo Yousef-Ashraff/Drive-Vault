@@ -3297,20 +3297,18 @@ impl SupabaseBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn upload_file_with_pipeline(
+    fn upload_file_blob_only(
         &self,
         token: &str,
         folder_id: &str,
         folder_name: &str,
         local_file: &Path,
         rel_in_folder: &str,
-        actor: &str,
-        action_label: &str,
         pool: &mut UploadPool,
         progress: &ProgressTracker,
         file_idx: usize,
         total_files: usize,
-    ) -> Result<(String, PoolTarget), String> {
+    ) -> Result<(String, String, String, u64, String, String, PoolTarget), String> {
         let file_name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -3323,7 +3321,6 @@ impl SupabaseBackend {
             .unwrap_or_default();
         let (size_bytes, file_hash) = hash_file(local_file)?;
         let file_id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
 
         let rel_parent = Path::new(rel_in_folder)
             .parent()
@@ -3483,6 +3480,46 @@ impl SupabaseBackend {
                 file_name, last_err
             )
         })?;
+
+        Ok((
+            file_id,
+            file_name,
+            ext,
+            size_bytes,
+            file_hash,
+            storage_key,
+            chosen_target,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_file_with_pipeline(
+        &self,
+        token: &str,
+        folder_id: &str,
+        folder_name: &str,
+        local_file: &Path,
+        rel_in_folder: &str,
+        actor: &str,
+        action_label: &str,
+        pool: &mut UploadPool,
+        progress: &ProgressTracker,
+        file_idx: usize,
+        total_files: usize,
+    ) -> Result<(String, PoolTarget), String> {
+        let now = Utc::now().to_rfc3339();
+        let (file_id, file_name, ext, size_bytes, file_hash, storage_key, chosen_target) = self
+            .upload_file_blob_only(
+                token,
+                folder_id,
+                folder_name,
+                local_file,
+                rel_in_folder,
+                pool,
+                progress,
+                file_idx,
+                total_files,
+            )?;
 
         let live_tok = self.fresh_token(token);
         let ins = self.rest_post_unit(
@@ -3774,40 +3811,15 @@ impl SupabaseBackend {
                 })
             }
             "replace" => {
-                let folder = match existing_opt {
-                    Some(ex) => {
-                        progress.step(0, source_files.len(), "Removing old files...");
-                        let old_files = self.fetch_folder_files_rows(token, &ex.id)?;
-                        let keys: Vec<String> = old_files
-                            .iter()
-                            .filter(|f| !is_folder_marker(f))
-                            .map(|f| f.storage_key.clone())
-                            .collect();
-                        if self.storage_delete_keys_cancelable(
-                            token,
-                            &keys,
-                            progress,
-                            &format!("Removing old files in '{}'", ex.name),
-                        ) {
-                            return Err(CANCELLED_ERR.to_string());
-                        }
-                        if self.config.storage_provider == "gdrive" {
-                            self.gdrive_delete_folder(token, "*", &ex.name, true);
-                        }
-                        self.rest_delete(token, "files", &[("folder_id", format!("eq.{}", ex.id))])?;
-                        self.rest_patch(
-                            token,
-                            "folders",
-                            &[("id", format!("eq.{}", ex.id))],
-                            &json!({
-                                "uploaded_by": actor,
-                                "uploaded_at": now,
-                                "modified_by": actor,
-                                "modified_at": now
-                            }),
-                        )?;
-                        ex
-                    }
+                // Upload-First, Delete-Old-Last:
+                // Old folder & old files remain 100% untouched until ALL new files upload successfully.
+                // Cancelling at any point deletes only the newly uploaded blobs and leaves the old folder intact.
+                let old_files = match existing_opt {
+                    Some(ref ex) => self.fetch_folder_files_rows(token, &ex.id)?,
+                    None => Vec::new(),
+                };
+                let (folder, created_new_folder) = match existing_opt {
+                    Some(ex) => (ex, false),
                     None => {
                         let mut rows: Vec<SbFolderRow> = self.rest_post(
                             token,
@@ -3824,8 +3836,11 @@ impl SupabaseBackend {
                             }),
                             "return=representation",
                         )?;
-                        rows.pop()
-                            .ok_or_else(|| "Failed to create folder.".to_string())?
+                        (
+                            rows.pop()
+                                .ok_or_else(|| "Failed to create folder.".to_string())?,
+                            true,
+                        )
                     }
                 };
 
@@ -3833,31 +3848,40 @@ impl SupabaseBackend {
                 let mut pool = self.prefetch_upload_pool(token, None);
 
                 let total = source_files.len();
+                let mut staged_new: Vec<(String, String, String, String, u64, String, String)> =
+                    Vec::new(); // (file_id, file_name, rel, ext, size_bytes, hash, storage_key)
                 let mut copied_paths = Vec::new();
-                let mut uploaded_rels = Vec::new();
                 let mut failed_files = Vec::new();
                 let mut cancelled = false;
+
                 for (idx, (local_path, rel)) in source_files.iter().enumerate() {
                     if progress.is_cancelled() {
                         cancelled = true;
                         break;
                     }
-                    match self.upload_file_with_pipeline(
+                    match self.upload_file_blob_only(
                         token,
                         &folder.id,
                         &folder.name,
                         local_path,
                         rel,
-                        actor,
-                        "Uploaded (folder replaced)",
                         &mut pool,
                         progress,
                         idx,
                         total,
                     ) {
-                        Ok((full_rel, _)) => {
-                            uploaded_rels.push(rel.clone());
-                            copied_paths.push(full_rel);
+                        Ok((file_id, file_name, ext, size_bytes, file_hash, storage_key, target)) => {
+                            pool.record_success(&target, size_bytes);
+                            copied_paths.push(format!("{}/{rel}", folder.name));
+                            staged_new.push((
+                                file_id,
+                                file_name,
+                                rel.clone(),
+                                ext,
+                                size_bytes,
+                                file_hash,
+                                storage_key,
+                            ));
                             progress.step(idx + 1, total, rel);
                         }
                         Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
@@ -3867,40 +3891,117 @@ impl SupabaseBackend {
                         Err(err) => {
                             crate::logger::log(
                                 "UPLOAD",
-                                &format!("apply_folder_upload[replace] FAIL [{}/{}] '{rel}': {err}", idx + 1, total),
+                                &format!(
+                                    "apply_folder_upload[replace] FAIL [{}/{}] '{rel}': {err}",
+                                    idx + 1,
+                                    total
+                                ),
                             );
                             failed_files.push(format!("{rel} ({err})"));
                             progress.step(idx + 1, total, format!("Failed: {rel}"));
                         }
                     }
                 }
-                if cancelled {
+
+                if cancelled || (staged_new.is_empty() && !failed_files.is_empty()) {
                     let live_tok = self.fresh_token(token);
-                    if !uploaded_rels.is_empty() {
-                        if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
-                            let ul: Vec<String> = uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
-                            let to_rm: Vec<&SbFileRow> = rows
-                                .iter()
-                                .filter(|r| ul.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase()))
-                                .collect();
-                            let keys: Vec<String> = to_rm
-                                .iter()
-                                .filter(|r| !is_folder_marker(r))
-                                .map(|r| r.storage_key.clone())
-                                .collect();
-                            self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back replaced files");
-                            let ids: Vec<String> = to_rm.iter().map(|r| r.id.clone()).collect();
-                            for chunk in ids.chunks(50) {
-                                let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
-                            }
-                        }
+                    let new_keys: Vec<String> =
+                        staged_new.iter().map(|s| s.6.clone()).collect();
+                    if !new_keys.is_empty() {
+                        self.storage_delete_keys_with_progress(
+                            &live_tok,
+                            &new_keys,
+                            progress,
+                            "Rolling back new files (old folder preserved)",
+                        );
                     }
-                    return Err(CANCELLED_ERR.to_string());
+                    if created_new_folder {
+                        let _ = self.rest_delete(
+                            &live_tok,
+                            "folders",
+                            &[("id", format!("eq.{}", folder.id))],
+                        );
+                    }
+                    if cancelled {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                    return Err(format!(
+                        "Could not replace '{}': {}",
+                        folder.name,
+                        failed_files.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                    ));
                 }
+
+                // Commit swap: remove old DB rows -> insert new DB rows -> delete old cloud blobs
+                let live_tok = self.fresh_token(token);
+                if !old_files.is_empty() {
+                    progress.step(total, total, "Swapping old folder with new files...");
+                    let old_ids: Vec<String> = old_files.iter().map(|f| f.id.clone()).collect();
+                    for chunk in old_ids.chunks(50) {
+                        let _ = self.rest_delete(
+                            &live_tok,
+                            "files",
+                            &[("id", format!("in.({})", chunk.join(",")))],
+                        );
+                    }
+                }
+
+                for (file_id, file_name, rel, ext, size_bytes, file_hash, storage_key) in
+                    &staged_new
+                {
+                    let _ = self.rest_post_unit(
+                        &live_tok,
+                        "files",
+                        &json!({
+                            "id": file_id,
+                            "folder_id": folder.id,
+                            "name": file_name,
+                            "relative_in_folder": rel,
+                            "normalized_name": normalize_text(file_name),
+                            "storage_key": storage_key,
+                            "extension": ext,
+                            "size_bytes": *size_bytes as i64,
+                            "sha256": file_hash,
+                            "created_by": actor,
+                            "created_at": now,
+                            "uploaded_by": actor,
+                            "uploaded_at": now,
+                            "modified_by": actor,
+                            "modified_at": now
+                        }),
+                        None,
+                    );
+                }
+
+                if !old_files.is_empty() {
+                    let old_keys: Vec<String> = old_files
+                        .iter()
+                        .filter(|f| !is_folder_marker(f))
+                        .map(|f| f.storage_key.clone())
+                        .collect();
+                    self.storage_delete_keys_with_progress(
+                        &live_tok,
+                        &old_keys,
+                        progress,
+                        "Cleaning up old files",
+                    );
+                }
+
+                let _ = self.rest_patch(
+                    &live_tok,
+                    "folders",
+                    &[("id", format!("eq.{}", folder.id))],
+                    &json!({
+                        "uploaded_by": actor,
+                        "uploaded_at": now,
+                        "modified_by": actor,
+                        "modified_at": now
+                    }),
+                );
 
                 let copied = copied_paths.len();
                 self.log_activity(
-                    token,
+                    &live_tok,
                     "folder",
                     &folder.id,
                     "Replaced folder",
@@ -4895,7 +4996,11 @@ impl SupabaseBackend {
                 .collect();
             if !sub_rows.is_empty() {
                 let total = sub_rows.len() + 1;
-                progress.step(0, total, format!("Removing subfolder '{sub_part}'..."));
+                progress.step(0, total, format!("Preparing to delete '{sub_part}' (click Cancel to keep all files)..."));
+                if progress.sleep_cancelable(2) {
+                    return Err(CANCELLED_ERR.to_string());
+                }
+                progress.step(0, total, format!("Deleting subfolder '{sub_part}'..."));
                 let keys: Vec<String> = sub_rows
                     .iter()
                     .filter(|r| !is_folder_marker(r))
@@ -4950,6 +5055,10 @@ impl SupabaseBackend {
             None => {
                 let files = self.fetch_folder_files_rows(token, &folder.id)?;
                 let total = files.len() + 2;
+                progress.step(0, total, format!("Preparing to delete '{}' (click Cancel to keep all files)...", folder.name));
+                if progress.sleep_cancelable(2) {
+                    return Err(CANCELLED_ERR.to_string());
+                }
                 progress.step(0, total, "Removing files from cloud storage...");
 
                 let keys: Vec<String> = files
