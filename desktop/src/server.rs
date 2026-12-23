@@ -1238,6 +1238,10 @@ fn handle_request(state: &AppState, mut req: Request) {
             None => json_response(200, &json!({ "has_pending": false })),
             Some(job) => {
                 let remaining = job.remaining_files().len();
+                let cloud_state = state
+                    .supabase
+                    .as_ref()
+                    .map(|sb| sb.get_cloud_folder_state(&tok, &job.target_folder));
                 json_response(
                     200,
                     &json!({
@@ -1248,7 +1252,8 @@ fn handle_request(state: &AppState, mut req: Request) {
                         "total_files": job.files.len(),
                         "completed_count": job.completed_rels.len(),
                         "remaining_count": remaining,
-                        "created_at": job.created_at
+                        "created_at": job.created_at,
+                        "cloud_state": cloud_state
                     }),
                 )
             }
@@ -1283,29 +1288,38 @@ fn handle_request(state: &AppState, mut req: Request) {
 
         (Method::Get, "/api/delete/queue") => match state.upload_queue.load_delete() {
             None => json_response(200, &json!({ "has_pending": false })),
-            Some(job) => json_response(
-                200,
-                &json!({
-                    "has_pending": true,
-                    "id": job.id,
-                    "target_path": job.target_path,
-                    "total_files": job.total_files,
-                    "trashed_count": job.trashed_items.len(),
-                    "phase": job.phase,
-                    "created_at": job.created_at
-                }),
-            ),
+            Some(job) => {
+                let cloud_state = state
+                    .supabase
+                    .as_ref()
+                    .map(|sb| sb.get_cloud_folder_state(&tok, &job.target_path));
+                json_response(
+                    200,
+                    &json!({
+                        "has_pending": true,
+                        "id": job.id,
+                        "target_path": job.target_path,
+                        "total_files": job.total_files,
+                        "snapshot_count": job.snapshot_file_ids.len(),
+                        "trashed_count": job.trashed_items.len(),
+                        "phase": job.phase,
+                        "created_at": job.created_at,
+                        "cloud_state": cloud_state
+                    }),
+                )
+            }
         },
 
         (Method::Post, "/api/delete/queue/resume") => match state.upload_queue.load_delete() {
             None => json_response(200, &json!({ "cancelled": true, "message": "No interrupted delete found." })),
             Some(job) => match state.supabase {
-                Some(ref sb) => match sb.delete_item_tracked(
+                Some(ref sb) => match sb.delete_item_tracked_with_snapshot(
                     &tok,
                     &job.target_path,
                     &user.username,
                     &state.progress,
                     Some(&state.upload_queue),
+                    Some(&job.snapshot_file_ids),
                 ) {
                     Ok(res) => json_response(200, &res),
                     Err(e) if e == CANCELLED_ERR => json_response(
@@ -1373,9 +1387,10 @@ fn handle_request(state: &AppState, mut req: Request) {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "folder".into());
-                    // Save pending upload queue for ALL folder modes (create / replace / add_new)
+                    // Save pending upload queue for ALL folder modes (create / replace / merge / add_new)
                     let job_kind = match body.mode.as_str() {
                         "replace" => "folder_replace",
+                        "merge" => "folder_merge",
                         "add_new" => "folder_add_new",
                         _ => "folder_root",
                     };

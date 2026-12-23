@@ -3609,6 +3609,21 @@
     }
   }
 
+  function formatCloudStateNotice(cs) {
+    if (!cs || cs.unknown) return "";
+    if (cs.exists === false) {
+      return `<div class="alert-box alert-danger" style="margin-top:8px;font-size:12.5px">
+        <strong>Cloud check:</strong> This folder was deleted while you were offline. Resuming an upload will recreate it with all files from your upload.
+      </div>`;
+    }
+    const by = cs.modified_by ? esc(cs.modified_by) : "Unknown";
+    const at = cs.modified_at ? esc(cs.modified_at) : "";
+    const count = typeof cs.file_count === "number" ? ` • <strong>${cs.file_count}</strong> file(s) currently in cloud` : "";
+    return `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#f8fafc;border:1px solid var(--border);font-size:12px;color:var(--text-muted)">
+      <strong>Cloud check:</strong> Last updated by <strong>${by}</strong>${at ? ` at ${at}` : ""}${count}
+    </div>`;
+  }
+
   async function checkPendingDeleteQueue() {
     if (!state.token) return;
     try {
@@ -3617,6 +3632,9 @@
       const trashedNote = dq.trashed_count > 0
         ? `<strong>${dq.trashed_count}</strong> file(s) were moved to Google Drive Trash before interruption.`
         : `No files were permanently removed yet.`;
+      const snapNote = dq.snapshot_count > 0
+        ? `<div style="font-size:12px;color:var(--text-muted);margin-top:6px">Resuming will only remove the <strong>${dq.snapshot_count}</strong> snapshotted file(s) — any new files added by teammates while offline will be kept.</div>`
+        : "";
       openModal({
         title: "Interrupted Delete Found",
         bodyHtml: `
@@ -3624,8 +3642,10 @@
             The previous deletion of <strong dir="auto">${esc(dq.target_path)}</strong> was interrupted (phase: <strong>${esc(dq.phase || "trashing")}</strong>).
           </div>
           <p style="font-size:13.5px;color:var(--text-muted)">
-            ${trashedNote} Choose whether to <strong>restore</strong> the trashed files or <strong>resume deleting</strong> the folder.
+            ${trashedNote} Choose whether to <strong>restore</strong> the trashed files or <strong>resume deleting</strong>.
           </p>
+          ${snapNote}
+          ${formatCloudStateNotice(dq.cloud_state)}
         `,
         buttons: [
           {
@@ -3688,9 +3708,10 @@
             The previous upload of <strong dir="auto">${esc(q.target_folder)}</strong> was interrupted before finishing.
           </div>
           <p style="font-size:13.5px;color:var(--text-muted)">
-            <strong>${q.remaining_count}</strong> of <strong>${q.total_files}</strong> file(s) still remain to be uploaded.
-            Would you like to resume where it stopped or cancel and remove what was uploaded?
+            <strong>${q.total_files}</strong> file(s) in this upload (<strong>${q.remaining_count}</strong> not yet checkpointed).
+            Resuming will <strong>live-check</strong> the cloud — uploading missing files, skipping identical ones, and safely updating changed ones without deleting extra files added by teammates.
           </p>
+          ${formatCloudStateNotice(q.cloud_state)}
         `,
         buttons: [
           {
@@ -4879,6 +4900,8 @@
             const label =
               mode === "replace"
                 ? `Replacing folder "${insp.folder_name}"...`
+                : mode === "merge"
+                ? `Merging folder "${insp.folder_name}"...`
                 : `Adding new files to "${insp.folder_name}"...`;
             const res = await withProgress(
               { operation: "upload", title: label, immediate: true },
@@ -4912,12 +4935,17 @@
               },
             },
             {
-              label: "Add New Files to Existing Folder",
+              label: "Add New Only",
               cls: "btn-success",
               onClick: (btn) => applyMode("add_new", btn),
             },
             {
-              label: "Replace Existing Folder",
+              label: "Merge (Update & Keep Existing)",
+              cls: "btn-primary",
+              onClick: (btn) => applyMode("merge", btn),
+            },
+            {
+              label: "Replace Entire Folder",
               cls: "btn-danger",
               onClick: (btn) => applyMode("replace", btn),
             },

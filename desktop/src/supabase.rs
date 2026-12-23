@@ -1979,6 +1979,36 @@ impl SupabaseBackend {
         (progress.is_cancelled(), trashed)
     }
 
+    /// Quick cloud state check for recovery popups (shows if a friend modified/deleted the folder while offline).
+    pub fn get_cloud_folder_state(&self, token: &str, folder_path: &str) -> Value {
+        let (root_name, _) = split_folder_rel(folder_path);
+        match self.find_folder_by_name(token, &root_name) {
+            Ok(Some(folder)) => {
+                let count = self
+                    .fetch_folder_files_rows(token, &folder.id)
+                    .map(|rows| rows.iter().filter(|r| !is_folder_marker(r)).count())
+                    .unwrap_or(0);
+                json!({
+                    "exists": true,
+                    "folder_name": folder.name,
+                    "modified_by": folder.modified_by,
+                    "modified_at": fmt_iso_ts(&folder.modified_at),
+                    "modified_at_iso": folder.modified_at,
+                    "file_count": count
+                })
+            }
+            Ok(None) => json!({
+                "exists": false,
+                "folder_name": root_name
+            }),
+            Err(_) => json!({
+                "exists": true,
+                "folder_name": root_name,
+                "unknown": true
+            }),
+        }
+    }
+
     pub fn restore_deleted_job(
         &self,
         token: &str,
@@ -3739,6 +3769,7 @@ impl SupabaseBackend {
 
         let title = match mode {
             "replace" => format!("Replacing folder '{}'", folder_name),
+            "merge" => format!("Merging folder '{}'", folder_name),
             "add_new" => format!("Adding new files to '{}'", folder_name),
             _ => format!("Uploading folder '{}'", folder_name),
         };
@@ -4335,6 +4366,263 @@ impl SupabaseBackend {
                     message: msg,
                 })
             }
+            "merge" => {
+                // Merge:
+                // - Missing in cloud -> upload
+                // - Exists with same size & hash -> skip
+                // - Exists with different size or hash -> upload-first, swap-last (safe on cancel)
+                // - Extra cloud-only files (friend's files / subfolders) -> kept untouched
+                let folder = existing_opt
+                    .ok_or_else(|| format!("Folder '{}' not found.", folder_name))?;
+                let existing_files = self.fetch_folder_files_rows(token, &folder.id)?;
+                let affinity = Self::detect_folder_affinity(&existing_files);
+                let mut existing_map: HashMap<String, SbFileRow> = HashMap::new();
+                for f in existing_files {
+                    if !is_folder_marker(&f) {
+                        existing_map.insert(f.relative_in_folder.replace('\\', "/").to_lowercase(), f);
+                    }
+                }
+
+                let total = source_files.len();
+                progress.step(0, total, "Checking storage capacities...");
+                let mut pool = self.prefetch_upload_pool(token, affinity);
+
+                let mut copied_paths = Vec::new();
+                let mut uploaded_new_keys: Vec<String> = Vec::new();
+                let mut inserted_new_ids: Vec<String> = Vec::new();
+                let mut failed_files = Vec::new();
+                let mut skipped_count = 0usize;
+                let mut updated_count = 0usize;
+                let mut cancelled = false;
+
+                for (idx, (local_path, rel)) in source_files.iter().enumerate() {
+                    if progress.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    let key_lower = rel.replace('\\', "/").to_lowercase();
+                    if let Some(ex_row) = existing_map.get(&key_lower) {
+                        let local_size = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+                        let same_size = ex_row.size_bytes.max(0) as u64 == local_size;
+                        let is_same = if !same_size {
+                            false
+                        } else if ex_row.sha256.is_empty() {
+                            true
+                        } else {
+                            hash_file(local_path)
+                                .map(|(_, h)| h == ex_row.sha256)
+                                .unwrap_or(false)
+                        };
+                        if is_same {
+                            skipped_count += 1;
+                            if let Some((qm, job_id)) = queue_ctx {
+                                qm.mark_completed(job_id, rel);
+                            }
+                            progress.step(idx + 1, total, format!("Unchanged: {rel}"));
+                            continue;
+                        }
+
+                        // Different size/hash -> Upload-First, Swap-Last
+                        match self.upload_file_blob_only(
+                            token,
+                            &folder.id,
+                            &folder.name,
+                            local_path,
+                            rel,
+                            &mut pool,
+                            progress,
+                            idx,
+                            total,
+                        ) {
+                            Ok((file_id, file_name, ext, size_bytes, file_hash, storage_key, target)) => {
+                                let live_tok = self.fresh_token(token);
+                                // Delete old DB row, insert new DB row, then remove old cloud blob
+                                let _ = self.rest_delete(
+                                    &live_tok,
+                                    "files",
+                                    &[("id", format!("eq.{}", ex_row.id))],
+                                );
+                                let ins = self.rest_post_unit(
+                                    &live_tok,
+                                    "files",
+                                    &json!({
+                                        "id": file_id,
+                                        "folder_id": folder.id,
+                                        "name": file_name,
+                                        "relative_in_folder": rel,
+                                        "normalized_name": normalize_text(&file_name),
+                                        "storage_key": storage_key,
+                                        "extension": ext,
+                                        "size_bytes": size_bytes as i64,
+                                        "sha256": file_hash,
+                                        "created_by": actor,
+                                        "created_at": now,
+                                        "uploaded_by": actor,
+                                        "uploaded_at": now,
+                                        "modified_by": actor,
+                                        "modified_at": now
+                                    }),
+                                    None,
+                                );
+                                if let Err(e) = ins {
+                                    self.storage_delete_keys(&live_tok, &[storage_key]);
+                                    failed_files.push(format!("{rel} ({e})"));
+                                    continue;
+                                }
+                                if !is_folder_marker(ex_row) {
+                                    self.storage_delete_keys(&live_tok, &[ex_row.storage_key.clone()]);
+                                }
+                                pool.record_success(&target, size_bytes);
+                                updated_count += 1;
+                                copied_paths.push(format!("{}/{rel}", folder.name));
+                                if let Some((qm, job_id)) = queue_ctx {
+                                    qm.mark_completed(job_id, rel);
+                                }
+                                progress.step(idx + 1, total, format!("Updated: {rel}"));
+                            }
+                            Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                                cancelled = true;
+                                break;
+                            }
+                            Err(err) => {
+                                failed_files.push(format!("{rel} ({err})"));
+                                progress.step(idx + 1, total, format!("Failed: {rel}"));
+                            }
+                        }
+                    } else {
+                        // Missing in cloud -> upload new file
+                        match self.upload_file_blob_only(
+                            token,
+                            &folder.id,
+                            &folder.name,
+                            local_path,
+                            rel,
+                            &mut pool,
+                            progress,
+                            idx,
+                            total,
+                        ) {
+                            Ok((file_id, file_name, ext, size_bytes, file_hash, storage_key, target)) => {
+                                let live_tok = self.fresh_token(token);
+                                let ins = self.rest_post_unit(
+                                    &live_tok,
+                                    "files",
+                                    &json!({
+                                        "id": file_id,
+                                        "folder_id": folder.id,
+                                        "name": file_name,
+                                        "relative_in_folder": rel,
+                                        "normalized_name": normalize_text(&file_name),
+                                        "storage_key": storage_key,
+                                        "extension": ext,
+                                        "size_bytes": size_bytes as i64,
+                                        "sha256": file_hash,
+                                        "created_by": actor,
+                                        "created_at": now,
+                                        "uploaded_by": actor,
+                                        "uploaded_at": now,
+                                        "modified_by": actor,
+                                        "modified_at": now
+                                    }),
+                                    None,
+                                );
+                                if let Err(e) = ins {
+                                    self.storage_delete_keys(&live_tok, &[storage_key]);
+                                    failed_files.push(format!("{rel} ({e})"));
+                                    continue;
+                                }
+                                pool.record_success(&target, size_bytes);
+                                uploaded_new_keys.push(storage_key);
+                                inserted_new_ids.push(file_id);
+                                copied_paths.push(format!("{}/{rel}", folder.name));
+                                if let Some((qm, job_id)) = queue_ctx {
+                                    qm.mark_completed(job_id, rel);
+                                }
+                                progress.step(idx + 1, total, rel);
+                            }
+                            Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                                cancelled = true;
+                                break;
+                            }
+                            Err(err) => {
+                                failed_files.push(format!("{rel} ({err})"));
+                                progress.step(idx + 1, total, format!("Failed: {rel}"));
+                            }
+                        }
+                    }
+                }
+
+                if cancelled {
+                    let live_tok = self.fresh_token(token);
+                    if !uploaded_new_keys.is_empty() {
+                        self.storage_delete_keys_with_progress(
+                            &live_tok,
+                            &uploaded_new_keys,
+                            progress,
+                            "Rolling back newly merged files",
+                        );
+                    }
+                    for chunk in inserted_new_ids.chunks(50) {
+                        let _ = self.rest_delete(
+                            &live_tok,
+                            "files",
+                            &[("id", format!("in.({})", chunk.join(",")))],
+                        );
+                    }
+                    return Err(CANCELLED_ERR.to_string());
+                }
+
+                let copied = copied_paths.len();
+                if copied > 0 {
+                    let live_tok = self.fresh_token(token);
+                    let _ = self.rest_patch(
+                        &live_tok,
+                        "folders",
+                        &[("id", format!("eq.{}", folder.id))],
+                        &json!({ "modified_by": actor, "modified_at": now }),
+                    );
+                    self.log_activity(
+                        &live_tok,
+                        "folder",
+                        &folder.id,
+                        "Merged folder",
+                        actor,
+                        &format!(
+                            "Merged {copied} file(s) ({updated_count} updated, {skipped_count} unchanged)"
+                        ),
+                    );
+                }
+                if copied == 0 && skipped_count == 0 && !failed_files.is_empty() {
+                    return Err(format!(
+                        "Failed to merge '{}': {}",
+                        folder.name,
+                        failed_files.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                    ));
+                }
+                let msg = if failed_files.is_empty() {
+                    format!(
+                        "Merged '{}': {} new, {} updated, {} unchanged (existing cloud-only files kept).",
+                        folder.name,
+                        copied.saturating_sub(updated_count),
+                        updated_count,
+                        skipped_count
+                    )
+                } else {
+                    format!(
+                        "Merged '{}' with warnings: {} uploaded/updated, {} failed.",
+                        folder.name,
+                        copied,
+                        failed_files.len()
+                    )
+                };
+                Ok(FolderUploadResult {
+                    folder_name: folder.name,
+                    mode: mode.into(),
+                    copied_files: copied,
+                    copied_relative_paths: copied_paths,
+                    message: msg,
+                })
+            }
             _ => Err(format!("Unsupported upload mode: {}", mode)),
         }
     }
@@ -4347,23 +4635,27 @@ impl SupabaseBackend {
         actor: &str,
         progress: &ProgressTracker,
     ) -> Result<FolderUploadResult, String> {
-        let remaining = job.remaining_files();
-        if remaining.is_empty() {
+        // Live-check EVERY file in job.files against the actual cloud state right now:
+        // - Missing in cloud (never uploaded or deleted by a friend) -> upload / re-upload
+        // - Exists with matching size & hash -> skip (no duplicates)
+        // - Exists with different size or hash -> upload-first, swap-last (except add_new mode)
+        // - Cloud-only extra files (friend's files / subfolders) -> kept untouched
+        if job.files.is_empty() {
             queue.clear();
             return Ok(FolderUploadResult {
                 folder_name: job.target_folder.clone(),
                 mode: "resume".into(),
                 copied_files: 0,
                 copied_relative_paths: Vec::new(),
-                message: "All files were already uploaded.".into(),
+                message: "No pending files left to upload.".into(),
             });
         }
 
         let (root_name, _) = split_folder_rel(&job.target_folder);
+        let now = Utc::now().to_rfc3339();
         let folder = match self.find_folder_by_name(token, &root_name)? {
             Some(f) => f,
             None => {
-                let now = Utc::now().to_rfc3339();
                 let mut rows: Vec<SbFolderRow> = self.rest_post(
                     token,
                     "folders",
@@ -4392,68 +4684,191 @@ impl SupabaseBackend {
                 .and_then(|s| s.strip_prefix("gdrive:"))
                 .map(|s| s.to_string())
         });
-        let existing_lower: Vec<String> = existing_rows
-            .iter()
-            .map(|r| r.relative_in_folder.replace('\\', "/").to_lowercase())
-            .collect();
+        let mut existing_map: HashMap<String, SbFileRow> = HashMap::new();
+        for r in existing_rows {
+            if !is_folder_marker(&r) {
+                existing_map.insert(r.relative_in_folder.replace('\\', "/").to_lowercase(), r);
+            }
+        }
 
-        let total = remaining.len();
+        let update_on_diff = job.kind != "folder_add_new";
+        let total = job.files.len();
         let _guard = ProgressGuard::start(
             progress,
             "upload",
-            format!("Resuming upload '{}' ({total} left)...", job.target_folder),
+            format!("Resuming & verifying '{}' ({total} file(s))...", job.target_folder),
             total,
         );
-        progress.step(0, total, "Checking storage capacities...");
+        progress.step(0, total, "Comparing local queue with live cloud state...");
         let mut pool = self.prefetch_upload_pool(token, affinity);
 
-        let mut uploaded_rels = Vec::new();
+        let mut uploaded_new_keys = Vec::new();
+        let mut inserted_new_ids = Vec::new();
         let mut uploaded_full_paths = Vec::new();
         let mut failed_files = Vec::new();
+        let mut skipped_count = 0usize;
+        let mut updated_count = 0usize;
         let mut cancelled = false;
 
-        for (idx, entry) in remaining.iter().enumerate() {
+        for (idx, entry) in job.files.iter().enumerate() {
             if progress.is_cancelled() {
                 cancelled = true;
                 break;
             }
-            if existing_lower.contains(&entry.rel_in_folder.replace('\\', "/").to_lowercase()) {
-                queue.mark_completed(&job.id, &entry.rel_in_folder);
-                progress.step(idx + 1, total, format!("Already uploaded: {}", entry.rel_in_folder));
-                continue;
-            }
             let local_path = Path::new(&entry.local_path);
-            if !local_path.exists() {
-                failed_files.push(format!("{} (local file not found)", entry.rel_in_folder));
-                queue.mark_completed(&job.id, &entry.rel_in_folder);
-                continue;
-            }
-            match self.upload_file_with_pipeline(
-                token,
-                &folder.id,
-                &folder.name,
-                local_path,
-                &entry.rel_in_folder,
-                actor,
-                "Uploaded file (resumed)",
-                &mut pool,
-                progress,
-                idx,
-                total,
-            ) {
-                Ok((full_rel, _)) => {
+            let rel_key = entry.rel_in_folder.replace('\\', "/").to_lowercase();
+
+            if let Some(ex_row) = existing_map.get(&rel_key) {
+                let local_size = if local_path.exists() {
+                    fs::metadata(local_path).map(|m| m.len()).unwrap_or(entry.size_bytes)
+                } else {
+                    entry.size_bytes
+                };
+                let same_size = ex_row.size_bytes.max(0) as u64 == local_size;
+                let is_same = if !same_size {
+                    false
+                } else if ex_row.sha256.is_empty() || !local_path.exists() {
+                    true
+                } else {
+                    hash_file(local_path)
+                        .map(|(_, h)| h == ex_row.sha256)
+                        .unwrap_or(false)
+                };
+
+                if is_same || !update_on_diff {
+                    skipped_count += 1;
                     queue.mark_completed(&job.id, &entry.rel_in_folder);
-                    uploaded_rels.push(entry.rel_in_folder.clone());
-                    uploaded_full_paths.push(full_rel);
-                    progress.step(idx + 1, total, &entry.rel_in_folder);
+                    progress.step(idx + 1, total, format!("Verified in cloud: {}", entry.rel_in_folder));
+                    continue;
                 }
-                Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
-                    cancelled = true;
-                    break;
+
+                // Exists with different size/hash -> upload-first, swap-last
+                if !local_path.exists() {
+                    failed_files.push(format!("{} (local file not found)", entry.rel_in_folder));
+                    continue;
                 }
-                Err(err) => {
-                    failed_files.push(format!("{} ({err})", entry.rel_in_folder));
-                    progress.step(idx + 1, total, format!("Failed: {}", entry.rel_in_folder));
+                match self.upload_file_blob_only(
+                    token,
+                    &folder.id,
+                    &folder.name,
+                    local_path,
+                    &entry.rel_in_folder,
+                    &mut pool,
+                    progress,
+                    idx,
+                    total,
+                ) {
+                    Ok((file_id, file_name, ext, size_bytes, file_hash, storage_key, target)) => {
+                        let live_tok = self.fresh_token(token);
+                        let _ = self.rest_delete(
+                            &live_tok,
+                            "files",
+                            &[("id", format!("eq.{}", ex_row.id))],
+                        );
+                        let ins = self.rest_post_unit(
+                            &live_tok,
+                            "files",
+                            &json!({
+                                "id": file_id,
+                                "folder_id": folder.id,
+                                "name": file_name,
+                                "relative_in_folder": entry.rel_in_folder,
+                                "normalized_name": normalize_text(&file_name),
+                                "storage_key": storage_key,
+                                "extension": ext,
+                                "size_bytes": size_bytes as i64,
+                                "sha256": file_hash,
+                                "created_by": actor,
+                                "created_at": now,
+                                "uploaded_by": actor,
+                                "uploaded_at": now,
+                                "modified_by": actor,
+                                "modified_at": now
+                            }),
+                            None,
+                        );
+                        if let Err(e) = ins {
+                            self.storage_delete_keys(&live_tok, &[storage_key]);
+                            failed_files.push(format!("{} ({e})", entry.rel_in_folder));
+                            continue;
+                        }
+                        self.storage_delete_keys(&live_tok, &[ex_row.storage_key.clone()]);
+                        pool.record_success(&target, size_bytes);
+                        queue.mark_completed(&job.id, &entry.rel_in_folder);
+                        updated_count += 1;
+                        uploaded_full_paths.push(format!("{}/{}", folder.name, entry.rel_in_folder));
+                        progress.step(idx + 1, total, format!("Updated: {}", entry.rel_in_folder));
+                    }
+                    Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(err) => {
+                        failed_files.push(format!("{} ({err})", entry.rel_in_folder));
+                        progress.step(idx + 1, total, format!("Failed: {}", entry.rel_in_folder));
+                    }
+                }
+            } else {
+                // Missing in cloud -> upload / re-upload it
+                if !local_path.exists() {
+                    failed_files.push(format!("{} (local file not found)", entry.rel_in_folder));
+                    continue;
+                }
+                match self.upload_file_blob_only(
+                    token,
+                    &folder.id,
+                    &folder.name,
+                    local_path,
+                    &entry.rel_in_folder,
+                    &mut pool,
+                    progress,
+                    idx,
+                    total,
+                ) {
+                    Ok((file_id, file_name, ext, size_bytes, file_hash, storage_key, target)) => {
+                        let live_tok = self.fresh_token(token);
+                        let ins = self.rest_post_unit(
+                            &live_tok,
+                            "files",
+                            &json!({
+                                "id": file_id,
+                                "folder_id": folder.id,
+                                "name": file_name,
+                                "relative_in_folder": entry.rel_in_folder,
+                                "normalized_name": normalize_text(&file_name),
+                                "storage_key": storage_key,
+                                "extension": ext,
+                                "size_bytes": size_bytes as i64,
+                                "sha256": file_hash,
+                                "created_by": actor,
+                                "created_at": now,
+                                "uploaded_by": actor,
+                                "uploaded_at": now,
+                                "modified_by": actor,
+                                "modified_at": now
+                            }),
+                            None,
+                        );
+                        if let Err(e) = ins {
+                            self.storage_delete_keys(&live_tok, &[storage_key]);
+                            failed_files.push(format!("{} ({e})", entry.rel_in_folder));
+                            continue;
+                        }
+                        pool.record_success(&target, size_bytes);
+                        queue.mark_completed(&job.id, &entry.rel_in_folder);
+                        uploaded_new_keys.push(storage_key);
+                        inserted_new_ids.push(file_id);
+                        uploaded_full_paths.push(format!("{}/{}", folder.name, entry.rel_in_folder));
+                        progress.step(idx + 1, total, &entry.rel_in_folder);
+                    }
+                    Err(err) if err == CANCELLED_ERR || progress.is_cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(err) => {
+                        failed_files.push(format!("{} ({err})", entry.rel_in_folder));
+                        progress.step(idx + 1, total, format!("Failed: {}", entry.rel_in_folder));
+                    }
                 }
             }
         }
@@ -4461,42 +4876,40 @@ impl SupabaseBackend {
         if cancelled {
             progress.set_rollback_status("Cancelling & removing resumed uploads...");
             let live_tok = self.fresh_token(token);
-            if !uploaded_rels.is_empty() {
-                if let Ok(rows) = self.fetch_folder_files_rows(&live_tok, &folder.id) {
-                    let ul: Vec<String> =
-                        uploaded_rels.iter().map(|s| s.to_lowercase()).collect();
-                    let to_rm: Vec<&SbFileRow> = rows
-                        .iter()
-                        .filter(|r| {
-                            ul.contains(&r.relative_in_folder.replace('\\', "/").to_lowercase())
-                        })
-                        .collect();
-                    let keys: Vec<String> = to_rm
-                        .iter()
-                        .filter(|r| !is_folder_marker(r))
-                        .map(|r| r.storage_key.clone())
-                        .collect();
-                    self.storage_delete_keys_with_progress(&live_tok, &keys, progress, "Rolling back resumed files");
-                    let ids: Vec<String> = to_rm.iter().map(|r| r.id.clone()).collect();
-                    for chunk in ids.chunks(50) {
-                        let _ = self.rest_delete(&live_tok, "files", &[("id", format!("in.({})", chunk.join(",")))]);
-                    }
-                }
+            if !uploaded_new_keys.is_empty() {
+                self.storage_delete_keys_with_progress(
+                    &live_tok,
+                    &uploaded_new_keys,
+                    progress,
+                    "Rolling back resumed files",
+                );
+            }
+            for chunk in inserted_new_ids.chunks(50) {
+                let _ = self.rest_delete(
+                    &live_tok,
+                    "files",
+                    &[("id", format!("in.({})", chunk.join(",")))],
+                );
             }
             return Err(CANCELLED_ERR.to_string());
         }
 
         queue.clear();
         let copied = uploaded_full_paths.len();
-        if copied == 0 && !failed_files.is_empty() {
+        if copied == 0 && skipped_count == 0 && !failed_files.is_empty() {
             return Err(failed_files.into_iter().take(5).collect::<Vec<_>>().join("; "));
         }
         let message = if failed_files.is_empty() {
-            format!("Resumed & finished uploading '{}' ({copied} file(s)).", job.target_folder)
+            format!(
+                "Resumed '{}': {} uploaded ({} updated), {} already in cloud.",
+                job.target_folder, copied, updated_count, skipped_count
+            )
         } else {
             format!(
-                "Resumed '{}': {copied}/{total} file(s) uploaded, {} failed.",
+                "Resumed '{}': {} uploaded, {} already in cloud, {} failed.",
                 job.target_folder,
+                copied,
+                skipped_count,
                 failed_files.len()
             )
         };
@@ -5167,6 +5580,18 @@ impl SupabaseBackend {
         progress: &ProgressTracker,
         del_queue: Option<&crate::upload_queue::UploadQueueManager>,
     ) -> Result<DeleteResult, String> {
+        self.delete_item_tracked_with_snapshot(token, relative_path, actor, progress, del_queue, None)
+    }
+
+    pub fn delete_item_tracked_with_snapshot(
+        &self,
+        token: &str,
+        relative_path: &str,
+        actor: &str,
+        progress: &ProgressTracker,
+        del_queue: Option<&crate::upload_queue::UploadQueueManager>,
+        snapshot_ids: Option<&[String]>,
+    ) -> Result<DeleteResult, String> {
         let _guard = ProgressGuard::start(
             progress,
             "delete",
@@ -5200,7 +5625,8 @@ impl SupabaseBackend {
                     .map(|r| r.storage_key.clone())
                     .collect();
 
-                let del_job_id = del_queue.map(|qm| qm.save_delete(relative_path, sub_rows.len()).id);
+                let snap_ids: Vec<String> = sub_rows.iter().map(|r| r.id.clone()).collect();
+                let del_job_id = del_queue.map(|qm| qm.save_delete(relative_path, sub_rows.len(), snap_ids).id);
                 let del_ctx = del_queue.zip(del_job_id.as_deref());
 
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
@@ -5285,7 +5711,26 @@ impl SupabaseBackend {
         let (folder, file_opt) = self.resolve_target(token, relative_path)?;
         match file_opt {
             None => {
-                let files = self.fetch_folder_files_rows(token, &folder.id)?;
+                let all_files = self.fetch_folder_files_rows(token, &folder.id)?;
+                // Snapshot Delete: when resuming an interrupted delete, only delete the exact
+                // snapshotted file IDs — keeping any new files added by a friend while offline!
+                let (files, kept_friend_files): (Vec<SbFileRow>, usize) = match snapshot_ids {
+                    Some(snap) if !snap.is_empty() => {
+                        let snap_set: std::collections::HashSet<&str> =
+                            snap.iter().map(|s| s.as_str()).collect();
+                        let mut to_del = Vec::new();
+                        let mut kept = 0usize;
+                        for f in all_files {
+                            if snap_set.contains(f.id.as_str()) {
+                                to_del.push(f);
+                            } else if !is_folder_marker(&f) {
+                                kept += 1;
+                            }
+                        }
+                        (to_del, kept)
+                    }
+                    _ => (all_files, 0),
+                };
                 let total = files.len() + 2;
                 let keys: Vec<String> = files
                     .iter()
@@ -5293,7 +5738,8 @@ impl SupabaseBackend {
                     .map(|f| f.storage_key.clone())
                     .collect();
 
-                let del_job_id = del_queue.map(|qm| qm.save_delete(&folder.name, files.len()).id);
+                let snap_ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
+                let del_job_id = del_queue.map(|qm| qm.save_delete(&folder.name, files.len(), snap_ids).id);
                 let del_ctx = del_queue.zip(del_job_id.as_deref());
 
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
@@ -5318,7 +5764,7 @@ impl SupabaseBackend {
                 }
 
                 // Grace window before permanent delete when no Google Drive items were trashed
-                if trashed_items.is_empty() {
+                if trashed_items.is_empty() && !files.is_empty() {
                     progress.step(0, total, format!("Preparing to delete '{}' (click Cancel to keep all files)...", folder.name));
                     if progress.sleep_cancelable(2) {
                         if let Some(qm) = del_queue {
@@ -5339,7 +5785,8 @@ impl SupabaseBackend {
                     progress,
                     &format!("Deleting '{}'", folder.name),
                 );
-                if self.config.storage_provider == "gdrive" {
+                // Only remove the folder itself if NO friend files remain
+                if kept_friend_files == 0 && self.config.storage_provider == "gdrive" {
                     self.gdrive_delete_folder(token, "*", &folder.name, false);
                 }
                 progress.step(files.len(), total, "Cleaning activity logs...");
@@ -5352,21 +5799,40 @@ impl SupabaseBackend {
                         "activity_log",
                         &[
                             ("target_type", "eq.file".into()),
-                            ("target_id", in_list),
+                            ("target_id", in_list.clone()),
                         ],
                     );
+                    if kept_friend_files > 0 {
+                        let _ = self.rest_delete(token, "files", &[("id", in_list)]);
+                    }
                 }
-                let _ = self.rest_delete(
-                    token,
-                    "activity_log",
-                    &[
-                        ("target_type", "eq.folder".into()),
-                        ("target_id", format!("eq.{}", folder.id)),
-                    ],
-                );
-                progress.step(files.len() + 1, total, &folder.name);
-
-                self.rest_delete(token, "folders", &[("id", format!("eq.{}", folder.id))])?;
+                let msg = if kept_friend_files > 0 {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = self.rest_patch(
+                        token,
+                        "folders",
+                        &[("id", format!("eq.{}", folder.id))],
+                        &json!({ "modified_by": actor, "modified_at": now }),
+                    );
+                    format!(
+                        "Removed {} snapshotted file(s) from '{}'. Kept {} newer file(s) added while offline.",
+                        files.len(),
+                        folder.name,
+                        kept_friend_files
+                    )
+                } else {
+                    let _ = self.rest_delete(
+                        token,
+                        "activity_log",
+                        &[
+                            ("target_type", "eq.folder".into()),
+                            ("target_id", format!("eq.{}", folder.id)),
+                        ],
+                    );
+                    progress.step(files.len() + 1, total, &folder.name);
+                    self.rest_delete(token, "folders", &[("id", format!("eq.{}", folder.id))])?;
+                    format!("Deleted folder '{}' from Supabase.", folder.name)
+                };
                 if let Some(qm) = del_queue {
                     qm.clear_delete();
                 }
@@ -5376,7 +5842,7 @@ impl SupabaseBackend {
                     item_type: "folder".into(),
                     name: folder.name.clone(),
                     relative_path: folder.name.clone(),
-                    message: format!("Deleted folder '{}' from Supabase.", folder.name),
+                    message: msg,
                 })
             }
             Some(file) => {

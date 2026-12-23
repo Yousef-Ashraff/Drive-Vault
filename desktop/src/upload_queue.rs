@@ -14,7 +14,7 @@ pub struct PendingFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUploadJob {
     pub id: String,
-    /// "folder_root" | "folder_replace" | "folder_add_new" | "folder_nested" | "files"
+    /// "folder_root" | "folder_replace" | "folder_merge" | "folder_add_new" | "folder_nested" | "files"
     pub kind: String,
     /// Root folder name (e.g. "WhatsApp Video") or target folder path (e.g. "WhatsApp Video/Sent")
     pub target_folder: String,
@@ -53,6 +53,9 @@ pub struct PendingDeleteJob {
     pub id: String,
     pub target_path: String,
     pub total_files: usize,
+    /// Exact DB file IDs that existed when delete started (keeps friend's newly added files safe on resume)
+    #[serde(default)]
+    pub snapshot_file_ids: Vec<String>,
     /// Google Drive items already moved to Trash (`trashed: true`)
     pub trashed_items: Vec<PendingDeleteItem>,
     pub phase: String, // "trashing" | "committing"
@@ -157,11 +160,17 @@ impl UploadQueueManager {
         serde_json::from_str(&text).ok()
     }
 
-    pub fn save_delete(&self, target_path: &str, total_files: usize) -> PendingDeleteJob {
+    pub fn save_delete(
+        &self,
+        target_path: &str,
+        total_files: usize,
+        snapshot_file_ids: Vec<String>,
+    ) -> PendingDeleteJob {
         let job = PendingDeleteJob {
             id: uuid::Uuid::new_v4().to_string(),
             target_path: target_path.to_string(),
             total_files,
+            snapshot_file_ids,
             trashed_items: Vec::new(),
             phase: "trashing".to_string(),
             created_at: Utc::now().to_rfc3339(),
@@ -257,7 +266,7 @@ mod tests {
         q.clear();
         assert!(q.load().is_none());
 
-        let del = q.save_delete("OldFolder", 12);
+        let del = q.save_delete("OldFolder", 12, vec!["db-id-1".into(), "db-id-2".into()]);
         q.append_delete_trashed(
             &del.id,
             vec![PendingDeleteItem {
@@ -268,6 +277,7 @@ mod tests {
         q.set_delete_phase(&del.id, "committing");
         let dl = q.load_delete().unwrap();
         assert_eq!(dl.target_path, "OldFolder");
+        assert_eq!(dl.snapshot_file_ids, vec!["db-id-1", "db-id-2"]);
         assert_eq!(dl.trashed_items.len(), 1);
         assert_eq!(dl.phase, "committing");
         q.clear_delete();
