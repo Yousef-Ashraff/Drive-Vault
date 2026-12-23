@@ -227,6 +227,10 @@ pub struct SupabaseBackend {
     upload_http: Client,
     sessions: Mutex<HashMap<String, SupabaseSession>>,
     gdrive_accounts: Mutex<Vec<GDriveAccountInfo>>,
+    /// Drives currently being migrated & removed (excluded from new uploads & folder affinity).
+    draining_drives: Mutex<std::collections::HashSet<String>>,
+    /// Incoming bytes reserved on destination storages by active migrations (`gdrive:<id>` or `supabase`).
+    reserved_bytes: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,7 +473,64 @@ impl SupabaseBackend {
             upload_http,
             sessions: Mutex::new(HashMap::new()),
             gdrive_accounts: Mutex::new(Vec::new()),
+            draining_drives: Mutex::new(std::collections::HashSet::new()),
+            reserved_bytes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn begin_migration_reservations(
+        &self,
+        source_drive_id: &str,
+        remaining_files: &[&crate::upload_queue::PendingMigrationFile],
+    ) {
+        self.draining_drives
+            .lock()
+            .unwrap()
+            .insert(source_drive_id.to_string());
+        let mut res = self.reserved_bytes.lock().unwrap();
+        for mf in remaining_files {
+            *res.entry(mf.target_storage.clone()).or_insert(0) += mf.size_bytes;
+        }
+    }
+
+    fn release_file_reservation(&self, target_storage: &str, size_bytes: u64) {
+        let mut res = self.reserved_bytes.lock().unwrap();
+        if let Some(val) = res.get_mut(target_storage) {
+            *val = val.saturating_sub(size_bytes);
+            if *val == 0 {
+                res.remove(target_storage);
+            }
+        }
+    }
+
+    fn end_migration_reservations(
+        &self,
+        source_drive_id: &str,
+        files: &[crate::upload_queue::PendingMigrationFile],
+    ) {
+        self.draining_drives.lock().unwrap().remove(source_drive_id);
+        let mut res = self.reserved_bytes.lock().unwrap();
+        for mf in files {
+            if let Some(val) = res.get_mut(&mf.target_storage) {
+                *val = val.saturating_sub(mf.size_bytes);
+                if *val == 0 {
+                    res.remove(&mf.target_storage);
+                }
+            }
+        }
+    }
+
+    fn get_reserved_for(&self, storage_id: &str) -> u64 {
+        self.reserved_bytes
+            .lock()
+            .unwrap()
+            .get(storage_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn is_drive_draining(&self, account_id: &str) -> bool {
+        self.draining_drives.lock().unwrap().contains(account_id)
     }
 
     // ---------- Auth ----------
@@ -1329,26 +1390,42 @@ impl SupabaseBackend {
             .filter(|f| matches!(parse_storage_key(&f.storage_key), StorageTarget::Supabase { .. }))
             .map(|f| f.size_bytes.max(0) as u64)
             .sum();
-        let sb_free = self.config.storage_limit_bytes.saturating_sub(sb_used);
+        let sb_reserved = self.get_reserved_for("supabase");
+        let sb_free = self
+            .config
+            .storage_limit_bytes
+            .saturating_sub(sb_used)
+            .saturating_sub(sb_reserved);
         let sb_max_file = if self.config.storage_limit_bytes <= 2 * 1024 * 1024 * 1024 {
             Some(SUPABASE_FREE_MAX_FILE_BYTES)
         } else {
             None
         };
 
+        let hidden_drives = self.get_hidden_drive_ids(token);
+        let draining_snap: std::collections::HashSet<String> =
+            self.draining_drives.lock().unwrap().clone();
+        let affinity_filtered = folder_affinity_drive.filter(|aid| {
+            !hidden_drives.iter().any(|h| h == aid) && !draining_snap.contains(aid)
+        });
+
         let drives = if self.config.storage_provider == "gdrive" {
             self.fetch_gdrive_accounts(token, true)
                 .into_iter()
+                .filter(|a| {
+                    !hidden_drives.iter().any(|h| h == &a.id) && !draining_snap.contains(&a.id)
+                })
                 .map(|a| {
                     let display = if !a.root_folder_name.is_empty() {
                         format!("Google Drive #{} ({})", a.id, a.root_folder_name)
                     } else {
                         format!("Google Drive #{}", a.id)
                     };
+                    let res_b = self.get_reserved_for(&format!("gdrive:{}", a.id));
                     PoolDrive {
                         id: a.id,
                         label: display,
-                        free_bytes: a.free_bytes,
+                        free_bytes: a.free_bytes.saturating_sub(res_b),
                         available: a.ok,
                     }
                 })
@@ -1362,7 +1439,7 @@ impl SupabaseBackend {
             supabase_free_bytes: sb_free,
             supabase_available: true,
             supabase_max_file_bytes: sb_max_file,
-            folder_affinity_drive,
+            folder_affinity_drive: affinity_filtered,
         }
     }
 
@@ -2666,6 +2743,30 @@ impl SupabaseBackend {
             .iter()
             .map(|s| s.as_str())
             .collect();
+
+        // Mark source Drive as draining and reserve destination space for all remaining files
+        let pending_refs: Vec<&crate::upload_queue::PendingMigrationFile> = job
+            .files
+            .iter()
+            .filter(|mf| !done_set.contains(mf.db_file_id.as_str()))
+            .collect();
+        self.begin_migration_reservations(&job.source_account_id, &pending_refs);
+        struct MigrationReservationGuard<'a> {
+            sb: &'a SupabaseBackend,
+            source_id: &'a str,
+            files: &'a [crate::upload_queue::PendingMigrationFile],
+        }
+        impl Drop for MigrationReservationGuard<'_> {
+            fn drop(&mut self) {
+                self.sb.end_migration_reservations(self.source_id, self.files);
+            }
+        }
+        let _res_guard = MigrationReservationGuard {
+            sb: self,
+            source_id: &job.source_account_id,
+            files: &job.files,
+        };
+
         let mut newly_copied_keys: Vec<String> = Vec::new();
         let mut migrated = 0usize;
         let mut cancelled = false;
@@ -2766,6 +2867,27 @@ impl SupabaseBackend {
                 }
             };
 
+            // Delete-during-migration guard: verify DB row still exists before swapping storage_key
+            let still_exists = self
+                .rest_get::<Vec<Value>>(
+                    &live_tok,
+                    "files",
+                    &[
+                        ("select", "id".into()),
+                        ("id", format!("eq.{}", mf.db_file_id)),
+                    ],
+                )
+                .map(|rows| !rows.is_empty())
+                .unwrap_or(true);
+            if !still_exists {
+                // User deleted this file while it was copying — discard new copy so we never resurrect it!
+                self.storage_delete_keys(&live_tok, &[new_key]);
+                self.release_file_reservation(&mf.target_storage, mf.size_bytes);
+                queue.mark_migration_file_completed(user_id, &job.id, &mf.db_file_id);
+                progress.step(idx + 1, total, format!("Skipped deleted file: {}", mf.file_name));
+                continue;
+            }
+
             // Verify DB swap before deleting old copy!
             if let Err(e) = self.rest_patch(
                 &live_tok,
@@ -2778,6 +2900,7 @@ impl SupabaseBackend {
             }
             // Safe to remove old copy now
             self.storage_delete_keys(&live_tok, &[mf.storage_key.clone()]);
+            self.release_file_reservation(&mf.target_storage, mf.size_bytes);
             newly_copied_keys.push(new_key);
             queue.mark_migration_file_completed(user_id, &job.id, &mf.db_file_id);
             migrated += 1;
@@ -2867,13 +2990,21 @@ impl SupabaseBackend {
                 } else {
                     "Connected Google Drive".into()
                 };
-                let is_active = !sb_active && acc.free_bytes > SAFETY_BUFFER_BYTES;
+                let draining = self.is_drive_draining(&acc.id);
+                let reserved = self.get_reserved_for(&format!("gdrive:{}", acc.id));
+                let effective_used = acc.used_bytes.saturating_add(reserved);
+                let effective_free = acc.free_bytes.saturating_sub(reserved);
+                let is_active = !sb_active && !draining && effective_free > SAFETY_BUFFER_BYTES;
                 let mut bd = make_storage_breakdown(
                     format!("gdrive:{}", acc.id),
-                    name,
-                    subtitle,
+                    if draining { format!("{name} — Draining") } else { name },
+                    if draining {
+                        format!("{subtitle} (Migrating out — locked for new uploads)")
+                    } else {
+                        subtitle
+                    },
                     is_active,
-                    acc.used_bytes,
+                    effective_used,
                     acc.limit_bytes,
                     file_count,
                 );

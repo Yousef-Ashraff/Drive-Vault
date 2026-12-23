@@ -378,6 +378,25 @@ impl TaskManager {
         }
     }
 
+    /// Auto-clear any stale "paused" badge for the same user & operation when the user resumes it.
+    pub fn clear_paused_for_user(&self, user_id: &str, operation: &str) {
+        self.inner
+            .recent
+            .lock()
+            .unwrap()
+            .retain(|r| !(r.user_id == user_id && r.operation == operation && r.status == "paused"));
+        if let Some(ref dir) = self.inner.persist_dir {
+            if !user_id.is_empty() {
+                let mut list = load_recent_file(dir, user_id);
+                let prev_len = list.len();
+                list.retain(|r| !(r.operation == operation && r.status == "paused"));
+                if list.len() != prev_len {
+                    save_recent_file(dir, user_id, &list);
+                }
+            }
+        }
+    }
+
     pub fn spawn_task(
         &self,
         operation: &str,

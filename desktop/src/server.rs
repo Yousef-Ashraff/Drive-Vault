@@ -1567,6 +1567,7 @@ fn handle_request(state: &Arc<AppState>, mut req: Request) {
             None => json_response(200, &json!({ "cancelled": true, "message": "No pending migration found." })),
             Some(job) => match state.supabase {
                 Some(ref _sb) => {
+                    state.tasks.clear_paused_for_user(&user.id, "migrate");
                     let task = state.tasks.spawn_task_for_user(
                         &user.id,
                         "migrate",
