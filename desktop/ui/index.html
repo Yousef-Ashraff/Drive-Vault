@@ -3252,10 +3252,10 @@
 
     const fileCount = Number(info.file_count || 0);
     const usedBytes = Number(info.used_bytes || 0);
-    const otherFree = Number(info.other_free_bytes || 0);
+    const otherFree = Number(info.total_other_free_bytes ?? info.other_free_bytes ?? 0);
     const canMigrate = Boolean(info.can_migrate);
     const strategy = info.strategy || "none";
-    const targets = Array.isArray(info.target_labels) ? info.target_labels : [];
+    const targets = Array.isArray(info.targets) ? info.targets : (Array.isArray(info.target_labels) ? info.target_labels : []);
 
     let bodyHtml = "";
     let actionLabel = "Remove Storage";
