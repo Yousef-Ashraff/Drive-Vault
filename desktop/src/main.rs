@@ -261,6 +261,27 @@ fn main() {
         let _ = tray_proxy.send_event(UserEvent::Tray(cmd));
     });
 
+    #[cfg(target_os = "windows")]
+    fn set_prevent_sleep(active: bool) {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        // ES_SYSTEM_REQUIRED keeps CPU/network awake while allowing monitor/screen to turn off normally.
+        let flags = if active {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        unsafe {
+            SetThreadExecutionState(flags);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn set_prevent_sleep(_active: bool) {}
+
     let monitor_proxy = proxy.clone();
     let monitor_state = Arc::clone(&state_for_loop);
     std::thread::spawn(move || {
@@ -274,7 +295,12 @@ fn main() {
                         snap.operation.as_str(),
                         "upload" | "inspect" | "download" | "delete" | "migrate"
                     ));
-            if was_busy && !is_busy {
+            if is_busy && !was_busy {
+                set_prevent_sleep(true);
+                logger::log("POWER", "Preventing Windows Sleep during active task (screen can still turn off)");
+            } else if was_busy && !is_busy {
+                set_prevent_sleep(false);
+                logger::log("POWER", "All tasks finished — normal Windows Sleep restored");
                 let _ = monitor_proxy.send_event(UserEvent::BackgroundUploadFinished);
             }
             was_busy = is_busy;

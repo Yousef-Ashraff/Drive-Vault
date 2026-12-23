@@ -1686,7 +1686,8 @@
     align-items: center;
     gap: 8px;
   }
-  .recent-task-status { font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 99px; }
+  .recent-task-status { font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 99px; border: none; cursor: pointer; flex-shrink: 0; }
+  .recent-task-status:hover { filter: brightness(0.94); }
   .recent-task-status.completed { background: #dcfce7; color: #166534; }
   .recent-task-status.failed { background: #fee2e2; color: #991b1b; }
   .recent-task-status.cancelled { background: #fef3c7; color: #92400e; }
@@ -2078,7 +2079,10 @@
     </div>
     <div id="progress-stack"></div>
     <div id="recent-tasks-wrap" class="hidden">
-      <div class="tasks-section-label">Recent Activity</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 4px 0">
+        <div class="tasks-section-label" style="padding:0">Recent Activity</div>
+        <button class="btn btn-ghost" id="btn-recent-clear" type="button" style="padding:1px 7px;font-size:11px">Clear</button>
+      </div>
       <div id="recent-tasks-list" style="display:flex;flex-direction:column;gap:6px;margin-top:5px"></div>
     </div>
   </div>
@@ -2274,14 +2278,47 @@
     wrap.classList.remove("hidden");
     box.innerHTML = arr.slice(0, 8).map((r) => {
       const st = esc(r.status || "completed");
+      const tid = esc(r.task_id || "");
       const label = st === "failed" ? "Failed" : st === "cancelled" ? "Cancelled" : "Done";
       return `
-        <div class="recent-task-row">
+        <div class="recent-task-row" data-recent-id="${tid}">
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" dir="auto" title="${esc(r.message || r.title)}">${esc(r.title)}</span>
-          <span class="recent-task-status ${st}">${label}</span>
+          <button type="button" class="recent-task-status ${st}" data-dismiss-recent="${tid}" title="Click to dismiss">${label}</button>
         </div>
       `;
     }).join("");
+    box.querySelectorAll("[data-dismiss-recent]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const tid = btn.getAttribute("data-dismiss-recent") || "";
+        const row = btn.closest(".recent-task-row");
+        if (row) row.remove();
+        state.recentTasks = state.recentTasks.filter((r) => String(r.task_id || "") !== tid);
+        syncTasksDockChrome(state.activeTaskCount);
+        if (!state.recentTasks.length) wrap.classList.add("hidden");
+        try {
+          await fetch("/api/tasks/recent/dismiss", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ task_id: tid }),
+          });
+        } catch {}
+      };
+    });
+    const clearBtn = $("btn-recent-clear");
+    if (clearBtn && !clearBtn.dataset.bound) {
+      clearBtn.dataset.bound = "1";
+      clearBtn.onclick = async (e) => {
+        e.stopPropagation();
+        state.recentTasks = [];
+        wrap.classList.add("hidden");
+        box.innerHTML = "";
+        syncTasksDockChrome(state.activeTaskCount);
+        try {
+          await fetch("/api/tasks/recent/clear", { method: "POST" });
+        } catch {}
+      };
+    }
   }
 
   function syncTasksDockChrome(activeCount) {
@@ -2438,13 +2475,30 @@
     }
   }
 
+  function showErrorToast(title, message) {
+    const msg = String(message || "An error occurred.");
+    logClient("ERROR_TOAST", `${title}: ${msg}`);
+    showToast(`${title}: ${msg.length > 90 ? msg.slice(0, 90) + "..." : msg}`, "error", {
+      label: "Details",
+      onClick: () => showErrorModal(title, msg),
+    });
+  }
+
   async function pollProgressOnce() {
     try {
       const res = await fetch("/api/progress");
       if (!res.ok) return;
       const p = await res.json();
       if (p) {
+        const prevActive = state.activeTaskCount;
         renderProgressCard(p);
+        const nowActive = (Array.isArray(p.tasks) ? p.tasks.filter((t) => t && t.active).length : 0);
+        if (prevActive > 0 && nowActive < prevActive) {
+          // A background task just finished — auto-refresh view, Storage, and Notifications
+          loadNotifications();
+          loadStorageUsage();
+          loadCurrentView();
+        }
         const hasTasks = (Array.isArray(p.tasks) && p.tasks.length > 0) || Boolean(p.active);
         if (!hasTasks && progressRefCount === 0 && progressPollTimer) {
           clearInterval(progressPollTimer);
@@ -3315,13 +3369,17 @@
             btn.disabled = true;
             closeModal();
             try {
-              const res = await withProgress(
-                { operation: shouldMigrate ? "migrate" : "delete", title: shouldMigrate ? `Migrating & removing ${driveName}...` : `Removing ${driveName}...`, immediate: true },
-                () => api("/api/admin/storage/migrate-remove", {
-                  method: "POST",
-                  body: JSON.stringify({ account_id: accountId, migrate: shouldMigrate }),
-                })
-              );
+              const res = await api("/api/admin/storage/migrate-remove", {
+                method: "POST",
+                body: JSON.stringify({ account_id: accountId, migrate: shouldMigrate }),
+              });
+              if (res && res.accepted) {
+                showToast(res.message || `Removing ${driveName} in the background...`, "info");
+                state.tasksPanelOpen = true;
+                ensureProgressPolling();
+                await pollProgressOnce();
+                return;
+              }
               if (res && res.cancelled) {
                 showToast(res.message || "Migration cancelled. Source Drive kept intact.", "info");
               } else {
@@ -3330,7 +3388,7 @@
               await loadStorageUsage();
               await loadCurrentView();
             } catch (err) {
-              showErrorModal("Remove Storage Error", err.message);
+              showErrorToast("Remove Storage Error", err.message);
             }
           },
         },
@@ -4431,10 +4489,14 @@
               btn.disabled = true;
               closeModal();
               try {
-                const res = await withProgress(
-                  { operation: "migrate", title: `Resuming migration of ${mq.source_label}...`, immediate: true },
-                  () => api("/api/migration/queue/resume", { method: "POST" })
-                );
+                const res = await api("/api/migration/queue/resume", { method: "POST" });
+                if (res && res.accepted) {
+                  showToast(res.message || `Resuming migration of ${mq.source_label} in the background...`, "info");
+                  state.tasksPanelOpen = true;
+                  ensureProgressPolling();
+                  await pollProgressOnce();
+                  return;
+                }
                 if (res && res.cancelled) {
                   showToast(res.message || "Migration cancelled.", "info");
                 } else {
@@ -4443,7 +4505,7 @@
                 await loadStorageUsage();
                 await loadCurrentView();
               } catch (err) {
-                showErrorModal("Resume Migration Error", err.message);
+                showErrorToast("Resume Migration Error", err.message);
               }
             },
           },

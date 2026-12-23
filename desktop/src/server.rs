@@ -562,7 +562,7 @@ fn execute_inverse_action(
     }
 }
 
-fn handle_request(state: &AppState, mut req: Request) {
+fn handle_request(state: &Arc<AppState>, mut req: Request) {
     let method = req.method().clone();
     let (path, params) = parse_query_params(req.url());
 
@@ -652,6 +652,23 @@ fn handle_request(state: &AppState, mut req: Request) {
             200,
             &json!({ "tasks": tasks, "recent_tasks": recent_tasks }),
         ));
+        return;
+    }
+
+    if method == Method::Post && path == "/api/tasks/recent/dismiss" {
+        let tid = read_json_body::<CancelTaskReq>(&mut req)
+            .map(|b| b.task_id)
+            .unwrap_or_default();
+        if !tid.trim().is_empty() {
+            state.tasks.dismiss_recent(tid.trim());
+        }
+        let _ = req.respond(json_response(200, &json!({ "ok": true })));
+        return;
+    }
+
+    if method == Method::Post && path == "/api/tasks/recent/clear" {
+        state.tasks.clear_recent();
+        let _ = req.respond(json_response(200, &json!({ "ok": true })));
         return;
     }
 
@@ -1524,15 +1541,66 @@ fn handle_request(state: &AppState, mut req: Request) {
                         format!("Resuming migration of {}...", job.source_label),
                         job.files.len(),
                     );
-                    let _tg = OwnedTaskGuard::new(task.clone());
-                    match sb.execute_migration_job(&tok, &job, &user.id, &state.upload_queue, &task) {
-                        Ok(v) => json_response(200, &v),
-                        Err(e) if e == CANCELLED_ERR => json_response(
-                            200,
-                            &json!({ "cancelled": true, "message": "Migration paused — source Drive stays connected." }),
-                        ),
-                        Err(e) => err_response(400, e),
-                    }
+                    let tid = task.task_id().to_string();
+                    let st_bg = Arc::clone(state);
+                    let tok_bg = tok.clone();
+                    let uid_bg = user.id.clone();
+                    let label_bg = job.source_label.clone();
+                    let label_resp = label_bg.clone();
+                    std::thread::spawn(move || {
+                        let Some(ref sb_bg) = st_bg.supabase else {
+                            task.finish_with_outcome("failed", "Cloud backend unavailable.");
+                            return;
+                        };
+                        match sb_bg.execute_migration_job(&tok_bg, &job, &uid_bg, &st_bg.upload_queue, &task) {
+                            Ok(v) => {
+                                let msg = v
+                                    .get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("Migration completed.")
+                                    .to_string();
+                                task.finish_with_outcome("completed", &msg);
+                                sb_bg.append_notification(
+                                    &tok_bg,
+                                    &uid_bg,
+                                    "completed",
+                                    &format!("Migrated {label_bg}"),
+                                    &msg,
+                                );
+                            }
+                            Err(e) if e == CANCELLED_ERR => {
+                                let msg = "Migration paused — source Drive stays connected.";
+                                task.finish_with_outcome("cancelled", msg);
+                                sb_bg.append_notification(
+                                    &tok_bg,
+                                    &uid_bg,
+                                    "cancelled",
+                                    &format!("Paused {label_bg} migration"),
+                                    msg,
+                                );
+                            }
+                            Err(e) => {
+                                logger::log("MIGRATE", &format!("Resume migration error: {e}"));
+                                task.finish_with_outcome("failed", &e);
+                                sb_bg.append_notification(
+                                    &tok_bg,
+                                    &uid_bg,
+                                    "failed",
+                                    &format!("Migration failed: {label_bg}"),
+                                    &e,
+                                );
+                            }
+                        }
+                    });
+                    json_response(
+                        202,
+                        &json!({
+                            "ok": true,
+                            "accepted": true,
+                            "task_id": tid,
+                            "message": format!("Resuming migration of {label_resp} in the background...")
+                        }),
+                    )
                 }
                 None => err_response(400, "Migration is only available in Cloud mode."),
             },
@@ -2437,26 +2505,77 @@ fn handle_request(state: &AppState, mut req: Request) {
                 Ok(body) => match state.supabase {
                     Some(ref sb) => {
                         let task = state.tasks.spawn_task(
-                            "migrate",
+                            if body.migrate { "migrate" } else { "delete" },
                             format!("Removing Google Drive #{}...", body.account_id),
                             0,
                         );
-                        let _tg = OwnedTaskGuard::new(task.clone());
-                        match sb.migrate_and_remove_drive(
-                            &tok,
-                            &body.account_id,
-                            body.migrate,
-                            &user.id,
-                            &state.upload_queue,
-                            &task,
-                        ) {
-                            Ok(v) => json_response(200, &v),
-                            Err(e) if e == CANCELLED_ERR => json_response(
-                                200,
-                                &json!({ "cancelled": true, "message": "Migration cancelled — source Google Drive stays connected." }),
-                            ),
-                            Err(e) => err_response(400, e),
-                        }
+                        let tid = task.task_id().to_string();
+                        let st_bg = Arc::clone(state);
+                        let tok_bg = tok.clone();
+                        let acc_bg = body.account_id.clone();
+                        let migrate_bg = body.migrate;
+                        let uid_bg = user.id.clone();
+                        std::thread::spawn(move || {
+                            let Some(ref sb_bg) = st_bg.supabase else {
+                                task.finish_with_outcome("failed", "Cloud backend unavailable.");
+                                return;
+                            };
+                            match sb_bg.migrate_and_remove_drive(
+                                &tok_bg,
+                                &acc_bg,
+                                migrate_bg,
+                                &uid_bg,
+                                &st_bg.upload_queue,
+                                &task,
+                            ) {
+                                Ok(v) => {
+                                    let msg = v
+                                        .get("message")
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("Google Drive storage removed.")
+                                        .to_string();
+                                    task.finish_with_outcome("completed", &msg);
+                                    sb_bg.append_notification(
+                                        &tok_bg,
+                                        &uid_bg,
+                                        "completed",
+                                        &format!("Removed Google Drive #{acc_bg}"),
+                                        &msg,
+                                    );
+                                }
+                                Err(e) if e == CANCELLED_ERR => {
+                                    let msg = "Migration cancelled — source Google Drive stays connected.";
+                                    task.finish_with_outcome("cancelled", msg);
+                                    sb_bg.append_notification(
+                                        &tok_bg,
+                                        &uid_bg,
+                                        "cancelled",
+                                        &format!("Cancelled Google Drive #{acc_bg} removal"),
+                                        msg,
+                                    );
+                                }
+                                Err(e) => {
+                                    logger::log("MIGRATE", &format!("Migrate-remove error: {e}"));
+                                    task.finish_with_outcome("failed", &e);
+                                    sb_bg.append_notification(
+                                        &tok_bg,
+                                        &uid_bg,
+                                        "failed",
+                                        &format!("Failed removing Google Drive #{acc_bg}"),
+                                        &e,
+                                    );
+                                }
+                            }
+                        });
+                        json_response(
+                            202,
+                            &json!({
+                                "ok": true,
+                                "accepted": true,
+                                "task_id": tid,
+                                "message": format!("Removing Google Drive #{} in the background...", body.account_id)
+                            }),
+                        )
                     }
                     None => err_response(400, "Only available in Cloud mode."),
                 },

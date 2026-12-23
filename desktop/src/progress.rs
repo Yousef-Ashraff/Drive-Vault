@@ -245,6 +245,15 @@ impl TaskManager {
         self.inner.recent.lock().unwrap().clone()
     }
 
+    pub fn dismiss_recent(&self, task_id: &str) {
+        let mut rec = self.inner.recent.lock().unwrap();
+        rec.retain(|r| r.task_id != task_id);
+    }
+
+    pub fn clear_recent(&self) {
+        self.inner.recent.lock().unwrap().clear();
+    }
+
     /// Create and register a new independent task tracker.
     /// The task automatically unregisters itself when `finish()` or `ProgressGuard` drops.
     pub fn spawn_task(

@@ -2274,9 +2274,9 @@ impl SupabaseBackend {
         let mut list = self.get_hidden_drive_ids(token);
         let id = account_id.trim().to_string();
         if !id.is_empty() && !list.iter().any(|x| x == &id) {
-            list.push(id);
+            list.push(id.clone());
             if let Ok(bytes) = serde_json::to_vec(&list) {
-                let _ = self
+                match self
                     .http
                     .post(format!(
                         "{}/storage/v1/object/{}/_dv_system/hidden_drives.json",
@@ -2287,7 +2287,24 @@ impl SupabaseBackend {
                     .header("Content-Type", "application/json")
                     .header("x-upsert", "true")
                     .body(bytes)
-                    .send();
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => {
+                        crate::logger::log("STORAGE", &format!("Saved hidden drive id '{id}'"));
+                    }
+                    Ok(r) => {
+                        crate::logger::log(
+                            "STORAGE",
+                            &format!("Failed saving hidden drive id '{id}' (HTTP {})", r.status()),
+                        );
+                    }
+                    Err(e) => {
+                        crate::logger::log(
+                            "STORAGE",
+                            &format!("Network error saving hidden drive id '{id}': {e}"),
+                        );
+                    }
+                }
             }
         }
     }

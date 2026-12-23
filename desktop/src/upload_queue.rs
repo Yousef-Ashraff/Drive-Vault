@@ -154,11 +154,12 @@ fn sanitize_uid(user_id: &str) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct UploadQueueManager {
     dir: PathBuf,
     legacy_upload_path: PathBuf,
     legacy_delete_path: PathBuf,
-    lock: Mutex<()>,
+    lock: std::sync::Arc<Mutex<()>>,
 }
 
 impl UploadQueueManager {
@@ -168,7 +169,7 @@ impl UploadQueueManager {
             dir: app_data_dir.to_path_buf(),
             legacy_upload_path: app_data_dir.join("upload_queue.json"),
             legacy_delete_path: app_data_dir.join("delete_queue.json"),
-            lock: Mutex::new(()),
+            lock: std::sync::Arc::new(Mutex::new(())),
         }
     }
 
