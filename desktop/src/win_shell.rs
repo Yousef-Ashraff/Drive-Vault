@@ -71,17 +71,28 @@ pub fn cleanup_if_mtp_temp(path: &Path) {
 }
 
 /// Best-effort cleanup of stale temp folders from previous interrupted runs.
-pub fn cleanup_stale_temp_dirs() {
+/// Skips any temp folder referenced by an active resume queue entry (`protected_source`).
+pub fn cleanup_stale_temp_dirs(protected_source: Option<&str>) {
     let temp_base = std::env::temp_dir();
     let Ok(entries) = std::fs::read_dir(&temp_base) else {
         return;
     };
+    let protected_lower = protected_source.map(|s| s.to_lowercase());
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(2 * 3600));
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with(TEMP_DIR_PREFIX) {
             continue;
+        }
+        if let Some(ref prot) = protected_lower {
+            if prot.contains(&name.to_lowercase()) {
+                crate::logger::log(
+                    "MTP",
+                    &format!("Keeping staged temp dir '{}' for unfinished resume job", entry.path().display()),
+                );
+                continue;
+            }
         }
         let is_old = match (entry.metadata().and_then(|m| m.modified()).ok(), cutoff) {
             (Some(mod_time), Some(limit)) => mod_time < limit,

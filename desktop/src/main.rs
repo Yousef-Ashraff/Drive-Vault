@@ -129,7 +129,9 @@ fn main() {
     let _ = fs::create_dir_all(&app_data_dir);
 
     logger::init(&app_data_dir);
-    win_shell::cleanup_stale_temp_dirs();
+    let upload_queue = UploadQueueManager::new(&app_data_dir);
+    let protected_mtp = upload_queue.protected_source_path();
+    win_shell::cleanup_stale_temp_dirs(protected_mtp.as_deref());
     std::panic::set_hook(Box::new(|info| {
         logger::log("PANIC", &format!("{info}"));
     }));
@@ -159,7 +161,7 @@ fn main() {
         supabase,
         progress: ProgressTracker::new(),
         undo: UndoManager::new(&app_data_dir),
-        upload_queue: UploadQueueManager::new(&app_data_dir),
+        upload_queue,
         access: AccessControlManager::new(&app_data_dir),
     });
     drop(progress);

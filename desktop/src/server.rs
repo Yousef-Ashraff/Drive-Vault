@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -198,6 +198,62 @@ fn html_response(html: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_data(html.as_bytes().to_vec())
         .with_status_code(StatusCode(200))
         .with_header(header)
+}
+
+fn collect_folder_queue_entries(src: &Path, rel_prefix: &str) -> Vec<PendingFileEntry> {
+    walkdir::WalkDir::new(src)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let rel = e
+                .path()
+                .strip_prefix(src)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let full_rel = if rel_prefix.is_empty() {
+                rel
+            } else {
+                format!("{rel_prefix}/{rel}")
+            };
+            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+            Some(PendingFileEntry {
+                local_path: e.path().to_string_lossy().to_string(),
+                rel_in_folder: full_rel,
+                size_bytes: sz,
+            })
+        })
+        .collect()
+}
+
+fn collect_file_queue_entries(paths: &[PathBuf], folder_path: &str) -> Vec<PendingFileEntry> {
+    let sub = folder_path
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .split_once('/')
+        .map(|(_, s)| s.trim_matches('/').to_string())
+        .unwrap_or_default();
+    paths
+        .iter()
+        .filter(|p| p.exists() && p.is_file())
+        .filter_map(|p| {
+            let fname = p.file_name()?.to_string_lossy().to_string();
+            let rel = if sub.is_empty() {
+                fname
+            } else {
+                format!("{sub}/{fname}")
+            };
+            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            Some(PendingFileEntry {
+                local_path: p.to_string_lossy().to_string(),
+                rel_in_folder: rel,
+                size_bytes: sz,
+            })
+        })
+        .collect()
 }
 
 fn parse_query_params(raw_url: &str) -> (String, HashMap<String, String>) {
@@ -1225,12 +1281,77 @@ fn handle_request(state: &AppState, mut req: Request) {
             },
         },
 
+        (Method::Get, "/api/delete/queue") => match state.upload_queue.load_delete() {
+            None => json_response(200, &json!({ "has_pending": false })),
+            Some(job) => json_response(
+                200,
+                &json!({
+                    "has_pending": true,
+                    "id": job.id,
+                    "target_path": job.target_path,
+                    "total_files": job.total_files,
+                    "trashed_count": job.trashed_items.len(),
+                    "phase": job.phase,
+                    "created_at": job.created_at
+                }),
+            ),
+        },
+
+        (Method::Post, "/api/delete/queue/resume") => match state.upload_queue.load_delete() {
+            None => json_response(200, &json!({ "cancelled": true, "message": "No interrupted delete found." })),
+            Some(job) => match state.supabase {
+                Some(ref sb) => match sb.delete_item_tracked(
+                    &tok,
+                    &job.target_path,
+                    &user.username,
+                    &state.progress,
+                    Some(&state.upload_queue),
+                ) {
+                    Ok(res) => json_response(200, &res),
+                    Err(e) if e == CANCELLED_ERR => json_response(
+                        200,
+                        &json!({ "cancelled": true, "message": "Delete cancelled and files restored." }),
+                    ),
+                    Err(e) => {
+                        state.upload_queue.clear_delete();
+                        err_response(400, e)
+                    }
+                },
+                None => {
+                    state.upload_queue.clear_delete();
+                    json_response(200, &json!({ "cancelled": true, "message": "Delete queue cleared." }))
+                }
+            },
+        },
+
+        (Method::Post, "/api/delete/queue/restore") => match state.upload_queue.load_delete() {
+            None => json_response(200, &json!({ "ok": true, "message": "No interrupted delete found." })),
+            Some(job) => match state.supabase {
+                Some(ref sb) => match sb.restore_deleted_job(
+                    &tok,
+                    &job,
+                    &state.upload_queue,
+                    &state.progress,
+                ) {
+                    Ok(msg) => json_response(200, &json!({ "ok": true, "message": msg })),
+                    Err(e) => err_response(400, e),
+                },
+                None => {
+                    state.upload_queue.clear_delete();
+                    json_response(200, &json!({ "ok": true, "message": "Delete queue cleared." }))
+                }
+            },
+        },
+
         (Method::Post, "/api/upload/queue/discard") => {
             if let Some(job) = state.upload_queue.load() {
                 if !job.completed_rels.is_empty() && job.kind == "folder_root" {
                     if let Some(ref sb) = state.supabase {
                         let _ = sb.delete_item(&tok, &job.target_folder, &user.username, &state.progress);
                     }
+                }
+                if !job.source_folder.trim().is_empty() {
+                    win_shell::cleanup_if_mtp_temp(Path::new(&job.source_folder));
                 }
             }
             state.upload_queue.clear();
@@ -1252,44 +1373,32 @@ fn handle_request(state: &AppState, mut req: Request) {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "folder".into());
-                    // Save pending upload queue so if the app/PC closes mid-upload it can resume next launch
-                    if body.mode == "create" {
-                        let entries: Vec<PendingFileEntry> = walkdir::WalkDir::new(&src)
-                            .min_depth(1)
-                            .into_iter()
-                            .filter_map(|e| e.ok())
-                            .filter(|e| e.file_type().is_file())
-                            .filter_map(|e| {
-                                let rel = e
-                                    .path()
-                                    .strip_prefix(&src)
-                                    .ok()?
-                                    .to_string_lossy()
-                                    .replace('\\', "/");
-                                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                                Some(PendingFileEntry {
-                                    local_path: e.path().to_string_lossy().to_string(),
-                                    rel_in_folder: rel,
-                                    size_bytes: sz,
-                                })
-                            })
-                            .collect();
-                        if !entries.is_empty() {
-                            state.upload_queue.save_new(
-                                "folder_root",
-                                &folder_name,
-                                &src.to_string_lossy(),
-                                entries,
-                            );
-                        }
-                    }
+                    // Save pending upload queue for ALL folder modes (create / replace / add_new)
+                    let job_kind = match body.mode.as_str() {
+                        "replace" => "folder_replace",
+                        "add_new" => "folder_add_new",
+                        _ => "folder_root",
+                    };
+                    let entries = collect_folder_queue_entries(&src, "");
+                    let q_job_id = if !entries.is_empty() {
+                        Some(
+                            state
+                                .upload_queue
+                                .save_new(job_kind, &folder_name, &src.to_string_lossy(), entries)
+                                .id,
+                        )
+                    } else {
+                        None
+                    };
+                    let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
                     let res = match state.supabase {
-                        Some(ref sb) => sb.apply_folder_upload(
+                        Some(ref sb) => sb.apply_folder_upload_with_queue(
                             &tok,
                             &src,
                             &body.mode,
                             &user.username,
                             &state.progress,
+                            q_ctx,
                         ),
                         None => {
                             let _pg = ProgressGuard::start(
@@ -1366,19 +1475,43 @@ fn handle_request(state: &AppState, mut req: Request) {
                         Ok(None) => json_response(200, &json!({ "cancelled": true })),
                         Ok(Some(picked_folder)) => {
                             let src = picked_folder.path().to_path_buf();
+                            let sub_name = src
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "folder".into());
+                            let rel_prefix = {
+                                let p_sub = parent
+                                    .split_once('/')
+                                    .map(|(_, s)| s.trim_matches('/').to_string())
+                                    .unwrap_or_default();
+                                if p_sub.is_empty() {
+                                    sub_name.clone()
+                                } else {
+                                    format!("{p_sub}/{sub_name}")
+                                }
+                            };
+                            let entries = collect_folder_queue_entries(&src, &rel_prefix);
+                            let q_job_id = if !entries.is_empty() {
+                                Some(
+                                    state
+                                        .upload_queue
+                                        .save_new("folder_nested", &parent, &src.to_string_lossy(), entries)
+                                        .id,
+                                )
+                            } else {
+                                None
+                            };
+                            let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
                             let res = match state.supabase {
-                                Some(ref sb) => sb.upload_folder_into_parent(
+                                Some(ref sb) => sb.upload_folder_into_parent_with_queue(
                                     &tok,
                                     &parent,
                                     &src,
                                     &user.username,
                                     &state.progress,
+                                    q_ctx,
                                 ),
                                 None => {
-                                    let sub_name = src
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| "folder".into());
                                     let _pg = ProgressGuard::start(
                                         &state.progress,
                                         "upload",
@@ -1390,6 +1523,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     apply_folder_upload(&dst_parent, &src, "create")
                                 }
                             };
+                            state.upload_queue.clear();
                             win_shell::cleanup_if_mtp_temp(&src);
                             match res {
                                 Ok(result) => json_response(200, &result),
@@ -1429,19 +1563,43 @@ fn handle_request(state: &AppState, mut req: Request) {
                     } else {
                         PathBuf::from(&body.source_path)
                     };
+                    let sub_name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "folder".into());
+                    let rel_prefix = {
+                        let p_sub = parent
+                            .split_once('/')
+                            .map(|(_, s)| s.trim_matches('/').to_string())
+                            .unwrap_or_default();
+                        if p_sub.is_empty() {
+                            sub_name.clone()
+                        } else {
+                            format!("{p_sub}/{sub_name}")
+                        }
+                    };
+                    let entries = collect_folder_queue_entries(&src, &rel_prefix);
+                    let q_job_id = if !entries.is_empty() {
+                        Some(
+                            state
+                                .upload_queue
+                                .save_new("folder_nested", &parent, &src.to_string_lossy(), entries)
+                                .id,
+                        )
+                    } else {
+                        None
+                    };
+                    let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
                     let res = match state.supabase {
-                        Some(ref sb) => sb.upload_folder_into_parent(
+                        Some(ref sb) => sb.upload_folder_into_parent_with_queue(
                             &tok,
                             &parent,
                             &src,
                             &user.username,
                             &state.progress,
+                            q_ctx,
                         ),
                         None => {
-                            let sub_name = src
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "folder".into());
                             let _pg = ProgressGuard::start(
                                 &state.progress,
                                 "upload",
@@ -1453,6 +1611,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                             apply_folder_upload(&dst_parent, &src, "create")
                         }
                     };
+                    state.upload_queue.clear();
                     win_shell::cleanup_if_mtp_temp(&src);
                     match res {
                         Ok(result) => json_response(200, &result),
@@ -1496,13 +1655,26 @@ fn handle_request(state: &AppState, mut req: Request) {
                                         files.len()
                                     ),
                                 );
+                                let entries = collect_file_queue_entries(&files, &body.folder_path);
+                                let q_job_id = if !entries.is_empty() {
+                                    Some(
+                                        state
+                                            .upload_queue
+                                            .save_new("files", &body.folder_path, "", entries)
+                                            .id,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
                                 let res = match state.supabase {
-                                    Some(ref sb) => sb.upload_files_to_folder(
+                                    Some(ref sb) => sb.upload_files_to_folder_with_queue(
                                         &tok,
                                         &body.folder_path,
                                         &files,
                                         &user.username,
                                         &state.progress,
+                                        q_ctx,
                                     ),
                                     None => {
                                         let _pg = ProgressGuard::start(
@@ -1530,6 +1702,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                         })
                                     }
                                 };
+                                state.upload_queue.clear();
                                 match res {
                                     Ok(result) => {
                                         if !result.uploaded.is_empty() {
@@ -1583,13 +1756,30 @@ fn handle_request(state: &AppState, mut req: Request) {
                             let _ = req.respond(err_response(400, "No readable files were found."));
                             return;
                         }
+                        let entries = collect_file_queue_entries(&paths, &body.folder_path);
+                        let src_hint = paths
+                            .first()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let q_job_id = if !entries.is_empty() {
+                            Some(
+                                state
+                                    .upload_queue
+                                    .save_new("files", &body.folder_path, &src_hint, entries)
+                                    .id,
+                            )
+                        } else {
+                            None
+                        };
+                        let q_ctx = q_job_id.as_deref().map(|id| (&state.upload_queue, id));
                         let res = match state.supabase {
-                            Some(ref sb) => sb.upload_files_to_folder(
+                            Some(ref sb) => sb.upload_files_to_folder_with_queue(
                                 &tok,
                                 &body.folder_path,
                                 &paths,
                                 &user.username,
                                 &state.progress,
+                                q_ctx,
                             ),
                             None => {
                                 let _pg = ProgressGuard::start(
@@ -1613,6 +1803,7 @@ fn handle_request(state: &AppState, mut req: Request) {
                                     })
                             }
                         };
+                        state.upload_queue.clear();
                         for p in &paths {
                             win_shell::cleanup_if_mtp_temp(p);
                         }
@@ -1872,9 +2063,13 @@ fn handle_request(state: &AppState, mut req: Request) {
                 }
                 let backup = backup_before_delete(state, &tok, &body.path, &user.username);
                 let res = match state.supabase {
-                    Some(ref sb) => {
-                        sb.delete_item(&tok, &body.path, &user.username, &state.progress)
-                    }
+                    Some(ref sb) => sb.delete_item_tracked(
+                        &tok,
+                        &body.path,
+                        &user.username,
+                        &state.progress,
+                        Some(&state.upload_queue),
+                    ),
                     None => {
                         let _pg = ProgressGuard::start(
                             &state.progress,

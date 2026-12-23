@@ -14,7 +14,7 @@ pub struct PendingFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUploadJob {
     pub id: String,
-    /// "folder_root" | "folder_nested" | "files"
+    /// "folder_root" | "folder_replace" | "folder_add_new" | "folder_nested" | "files"
     pub kind: String,
     /// Root folder name (e.g. "WhatsApp Video") or target folder path (e.g. "WhatsApp Video/Sent")
     pub target_folder: String,
@@ -42,8 +42,26 @@ impl PendingUploadJob {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDeleteItem {
+    pub account_id: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDeleteJob {
+    pub id: String,
+    pub target_path: String,
+    pub total_files: usize,
+    /// Google Drive items already moved to Trash (`trashed: true`)
+    pub trashed_items: Vec<PendingDeleteItem>,
+    pub phase: String, // "trashing" | "committing"
+    pub created_at: String,
+}
+
 pub struct UploadQueueManager {
     path: PathBuf,
+    delete_path: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -52,6 +70,7 @@ impl UploadQueueManager {
         let _ = fs::create_dir_all(app_data_dir);
         Self {
             path: app_data_dir.join("upload_queue.json"),
+            delete_path: app_data_dir.join("delete_queue.json"),
             lock: Mutex::new(()),
         }
     }
@@ -65,6 +84,12 @@ impl UploadQueueManager {
             return None;
         }
         Some(job)
+    }
+
+    pub fn protected_source_path(&self) -> Option<String> {
+        self.load()
+            .map(|j| j.source_folder)
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn save_new(
@@ -123,5 +148,131 @@ impl UploadQueueManager {
     pub fn clear(&self) {
         let _g = self.lock.lock().unwrap();
         let _ = fs::remove_file(&self.path);
+    }
+
+    // ---------- Delete recovery queue ----------
+    pub fn load_delete(&self) -> Option<PendingDeleteJob> {
+        let _g = self.lock.lock().unwrap();
+        let text = fs::read_to_string(&self.delete_path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save_delete(&self, target_path: &str, total_files: usize) -> PendingDeleteJob {
+        let job = PendingDeleteJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            target_path: target_path.to_string(),
+            total_files,
+            trashed_items: Vec::new(),
+            phase: "trashing".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _g = self.lock.lock().unwrap();
+        if let Ok(json) = serde_json::to_string(&job) {
+            let tmp = self.delete_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.delete_path);
+            }
+        }
+        job
+    }
+
+    pub fn append_delete_trashed(&self, job_id: &str, items: Vec<PendingDeleteItem>) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(text) = fs::read_to_string(&self.delete_path) else {
+            return;
+        };
+        let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) else {
+            return;
+        };
+        if job.id != job_id {
+            return;
+        }
+        job.trashed_items.extend(items);
+        if let Ok(json) = serde_json::to_string(&job) {
+            let tmp = self.delete_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.delete_path);
+            }
+        }
+    }
+
+    pub fn set_delete_phase(&self, job_id: &str, phase: &str) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(text) = fs::read_to_string(&self.delete_path) else {
+            return;
+        };
+        let Ok(mut job) = serde_json::from_str::<PendingDeleteJob>(&text) else {
+            return;
+        };
+        if job.id != job_id {
+            return;
+        }
+        job.phase = phase.to_string();
+        if let Ok(json) = serde_json::to_string(&job) {
+            let tmp = self.delete_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.delete_path);
+            }
+        }
+    }
+
+    pub fn clear_delete(&self) {
+        let _g = self.lock.lock().unwrap();
+        let _ = fs::remove_file(&self.delete_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_and_delete_queues_checkpoint_and_recover() {
+        let dir = std::env::temp_dir().join(format!("dv_q_test_{}", uuid::Uuid::new_v4()));
+        let q = UploadQueueManager::new(&dir);
+
+        let up = q.save_new(
+            "folder_root",
+            "Photos",
+            r"C:\Temp\drive_vault_mtp_abc\Photos",
+            vec![
+                PendingFileEntry {
+                    local_path: "a.jpg".into(),
+                    rel_in_folder: "a.jpg".into(),
+                    size_bytes: 10,
+                },
+                PendingFileEntry {
+                    local_path: "b.jpg".into(),
+                    rel_in_folder: "sub/b.jpg".into(),
+                    size_bytes: 20,
+                },
+            ],
+        );
+        q.mark_completed(&up.id, "a.jpg");
+        let loaded = q.load().unwrap();
+        assert_eq!(loaded.completed_rels.len(), 1);
+        assert_eq!(loaded.remaining_files().len(), 1);
+        assert_eq!(loaded.remaining_files()[0].rel_in_folder, "sub/b.jpg");
+        assert!(q.protected_source_path().unwrap().contains("drive_vault_mtp_abc"));
+        q.clear();
+        assert!(q.load().is_none());
+
+        let del = q.save_delete("OldFolder", 12);
+        q.append_delete_trashed(
+            &del.id,
+            vec![PendingDeleteItem {
+                account_id: "1".into(),
+                file_id: "f123".into(),
+            }],
+        );
+        q.set_delete_phase(&del.id, "committing");
+        let dl = q.load_delete().unwrap();
+        assert_eq!(dl.target_path, "OldFolder");
+        assert_eq!(dl.trashed_items.len(), 1);
+        assert_eq!(dl.phase, "committing");
+        q.clear_delete();
+        assert!(q.load_delete().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

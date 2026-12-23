@@ -3609,11 +3609,78 @@
     }
   }
 
+  async function checkPendingDeleteQueue() {
+    if (!state.token) return;
+    try {
+      const dq = await api("/api/delete/queue");
+      if (!dq || !dq.has_pending) return;
+      const trashedNote = dq.trashed_count > 0
+        ? `<strong>${dq.trashed_count}</strong> file(s) were moved to Google Drive Trash before interruption.`
+        : `No files were permanently removed yet.`;
+      openModal({
+        title: "Interrupted Delete Found",
+        bodyHtml: `
+          <div class="alert-box alert-warn">
+            The previous deletion of <strong dir="auto">${esc(dq.target_path)}</strong> was interrupted (phase: <strong>${esc(dq.phase || "trashing")}</strong>).
+          </div>
+          <p style="font-size:13.5px;color:var(--text-muted)">
+            ${trashedNote} Choose whether to <strong>restore</strong> the trashed files or <strong>resume deleting</strong> the folder.
+          </p>
+        `,
+        buttons: [
+          {
+            label: "Restore from Trash",
+            cls: "btn-success",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                const res = await withProgress(
+                  { operation: "delete", title: `Restoring "${dq.target_path}"...`, immediate: true },
+                  () => api("/api/delete/queue/restore", { method: "POST" })
+                );
+                showToast(res.message || "Files restored from Trash.", "success");
+                await loadCurrentView();
+              } catch (err) {
+                showErrorModal("Restore Error", err.message);
+              }
+            },
+          },
+          {
+            label: "Resume Delete",
+            cls: "btn-danger",
+            onClick: async (btn) => {
+              btn.disabled = true;
+              closeModal();
+              try {
+                const res = await withProgress(
+                  { operation: "delete", title: `Resuming delete "${dq.target_path}"...`, immediate: true },
+                  () => api("/api/delete/queue/resume", { method: "POST" })
+                );
+                if (res && res.cancelled) {
+                  showToast(res.message || "Delete cancelled and files restored.", "info");
+                } else {
+                  showToast(res.message || "Folder deleted.", "success");
+                }
+                await loadCurrentView();
+              } catch (err) {
+                showErrorModal("Resume Delete Error", err.message);
+              }
+            },
+          },
+        ],
+      });
+    } catch {}
+  }
+
   async function checkPendingUploadQueue() {
     if (!state.token) return;
     try {
       const q = await api("/api/upload/queue");
-      if (!q || !q.has_pending) return;
+      if (!q || !q.has_pending) {
+        await checkPendingDeleteQueue();
+        return;
+      }
       openModal({
         title: "Unfinished Upload Found",
         bodyHtml: `

@@ -1919,6 +1919,7 @@ impl SupabaseBackend {
         keys: &[String],
         progress: &ProgressTracker,
         label: &str,
+        del_queue: Option<(&crate::upload_queue::UploadQueueManager, &str)>,
     ) -> (bool, Vec<Value>) {
         let mut gdrive_items = Vec::new();
         for k in keys {
@@ -1955,6 +1956,18 @@ impl SupabaseBackend {
             match resp {
                 Ok(r) if r.status().is_success() => {
                     trashed.extend(chunk.iter().cloned());
+                    if let Some((qm, job_id)) = del_queue {
+                        let recorded: Vec<crate::upload_queue::PendingDeleteItem> = chunk
+                            .iter()
+                            .filter_map(|v| {
+                                Some(crate::upload_queue::PendingDeleteItem {
+                                    account_id: v.get("account_id")?.as_str()?.to_string(),
+                                    file_id: v.get("file_id")?.as_str()?.to_string(),
+                                })
+                            })
+                            .collect();
+                        qm.append_delete_trashed(job_id, recorded);
+                    }
                 }
                 _ => {
                     // Older gdrive-proxy without "trash" action — stop soft-trash phase cleanly
@@ -1964,6 +1977,43 @@ impl SupabaseBackend {
             done += chunk.len();
         }
         (progress.is_cancelled(), trashed)
+    }
+
+    pub fn restore_deleted_job(
+        &self,
+        token: &str,
+        job: &crate::upload_queue::PendingDeleteJob,
+        queue: &crate::upload_queue::UploadQueueManager,
+        progress: &ProgressTracker,
+    ) -> Result<String, String> {
+        let _guard = ProgressGuard::start(
+            progress,
+            "delete",
+            format!("Restoring '{}' from Trash...", job.target_path),
+            job.trashed_items.len(),
+        );
+        let items: Vec<Value> = job
+            .trashed_items
+            .iter()
+            .map(|it| {
+                json!({
+                    "account_id": it.account_id,
+                    "file_id": it.file_id
+                })
+            })
+            .collect();
+        self.gdrive_untrash_with_progress(
+            token,
+            &items,
+            progress,
+            &format!("Restoring '{}'", job.target_path),
+        );
+        queue.clear_delete();
+        Ok(format!(
+            "Restored {} trashed file(s) in '{}'.",
+            items.len(),
+            job.target_path
+        ))
     }
 
     /// Restore previously trashed Google Drive items (`trashed: false`) when a delete is cancelled.
@@ -3650,6 +3700,18 @@ impl SupabaseBackend {
         actor: &str,
         progress: &ProgressTracker,
     ) -> Result<FolderUploadResult, String> {
+        self.apply_folder_upload_with_queue(token, source_folder, mode, actor, progress, None)
+    }
+
+    pub fn apply_folder_upload_with_queue(
+        &self,
+        token: &str,
+        source_folder: &Path,
+        mode: &str,
+        actor: &str,
+        progress: &ProgressTracker,
+        queue_ctx: Option<(&crate::upload_queue::UploadQueueManager, &str)>,
+    ) -> Result<FolderUploadResult, String> {
         if !source_folder.exists() || !source_folder.is_dir() {
             return Err("Selected source is not a valid folder.".into());
         }
@@ -3757,6 +3819,9 @@ impl SupabaseBackend {
                                     &[("id", format!("eq.{}", folder.id))],
                                     &json!({ "storage_account_id": sa_id }),
                                 );
+                            }
+                            if let Some((qm, job_id)) = queue_ctx {
+                                qm.mark_completed(job_id, rel);
                             }
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
@@ -4174,6 +4239,9 @@ impl SupabaseBackend {
                                 );
                             }
                             uploaded_rels.push(rel.clone());
+                            if let Some((qm, job_id)) = queue_ctx {
+                                qm.mark_completed(job_id, rel);
+                            }
                             copied_paths.push(full_rel);
                             progress.step(idx + 1, total, rel);
                         }
@@ -4442,6 +4510,7 @@ impl SupabaseBackend {
     }
 
     /// Upload a local folder (preserving its entire nested subfolder tree) INSIDE an existing folder path.
+    #[allow(dead_code)]
     pub fn upload_folder_into_parent(
         &self,
         token: &str,
@@ -4449,6 +4518,25 @@ impl SupabaseBackend {
         source_folder: &Path,
         actor: &str,
         progress: &ProgressTracker,
+    ) -> Result<FolderUploadResult, String> {
+        self.upload_folder_into_parent_with_queue(
+            token,
+            parent_folder_path,
+            source_folder,
+            actor,
+            progress,
+            None,
+        )
+    }
+
+    pub fn upload_folder_into_parent_with_queue(
+        &self,
+        token: &str,
+        parent_folder_path: &str,
+        source_folder: &Path,
+        actor: &str,
+        progress: &ProgressTracker,
+        queue_ctx: Option<(&crate::upload_queue::UploadQueueManager, &str)>,
     ) -> Result<FolderUploadResult, String> {
         if !source_folder.exists() || !source_folder.is_dir() {
             return Err("Selected source is not a valid folder.".into());
@@ -4574,6 +4662,9 @@ impl SupabaseBackend {
                 total,
             ) {
                 Ok((full_rel, _)) => {
+                    if let Some((qm, job_id)) = queue_ctx {
+                        qm.mark_completed(job_id, rel_in_folder);
+                    }
                     uploaded_rels.push(rel_in_folder.clone());
                     uploaded_full_paths.push(full_rel);
                     progress.step(idx + 1, total, rel_in_folder);
@@ -4651,6 +4742,18 @@ impl SupabaseBackend {
         source_files: &[PathBuf],
         actor: &str,
         progress: &ProgressTracker,
+    ) -> Result<FileUploadResult, String> {
+        self.upload_files_to_folder_with_queue(token, folder_name, source_files, actor, progress, None)
+    }
+
+    pub fn upload_files_to_folder_with_queue(
+        &self,
+        token: &str,
+        folder_name: &str,
+        source_files: &[PathBuf],
+        actor: &str,
+        progress: &ProgressTracker,
+        queue_ctx: Option<(&crate::upload_queue::UploadQueueManager, &str)>,
     ) -> Result<FileUploadResult, String> {
         let trimmed = folder_name.trim();
         if trimmed.is_empty() {
@@ -4747,6 +4850,9 @@ impl SupabaseBackend {
                             &[("id", format!("eq.{}", folder.id))],
                             &json!({ "storage_account_id": new_sa_id }),
                         );
+                    }
+                    if let Some((qm, job_id)) = queue_ctx {
+                        qm.mark_completed(job_id, &rel_in_folder);
                     }
                     existing_names.push(lower);
                     uploaded.push(file_name.clone());
@@ -5050,6 +5156,17 @@ impl SupabaseBackend {
         actor: &str,
         progress: &ProgressTracker,
     ) -> Result<DeleteResult, String> {
+        self.delete_item_tracked(token, relative_path, actor, progress, None)
+    }
+
+    pub fn delete_item_tracked(
+        &self,
+        token: &str,
+        relative_path: &str,
+        actor: &str,
+        progress: &ProgressTracker,
+        del_queue: Option<&crate::upload_queue::UploadQueueManager>,
+    ) -> Result<DeleteResult, String> {
         let _guard = ProgressGuard::start(
             progress,
             "delete",
@@ -5083,12 +5200,16 @@ impl SupabaseBackend {
                     .map(|r| r.storage_key.clone())
                     .collect();
 
+                let del_job_id = del_queue.map(|qm| qm.save_delete(relative_path, sub_rows.len()).id);
+                let del_ctx = del_queue.zip(del_job_id.as_deref());
+
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
                 let (cancelled_soft, trashed_items) = self.gdrive_soft_trash_cancelable(
                     token,
                     &keys,
                     progress,
                     &format!("Trashing '{sub_part}'"),
+                    del_ctx,
                 );
                 if cancelled_soft {
                     self.gdrive_untrash_with_progress(
@@ -5097,6 +5218,9 @@ impl SupabaseBackend {
                         progress,
                         &format!("Restoring '{sub_part}'"),
                     );
+                    if let Some(qm) = del_queue {
+                        qm.clear_delete();
+                    }
                     return Err(CANCELLED_ERR.to_string());
                 }
 
@@ -5104,11 +5228,17 @@ impl SupabaseBackend {
                 if trashed_items.is_empty() {
                     progress.step(0, total, format!("Preparing to delete '{sub_part}' (click Cancel to keep all files)..."));
                     if progress.sleep_cancelable(2) {
+                        if let Some(qm) = del_queue {
+                            qm.clear_delete();
+                        }
                         return Err(CANCELLED_ERR.to_string());
                     }
                 }
 
                 // Phase 2: Commit permanent delete
+                if let Some((qm, jid)) = del_ctx {
+                    qm.set_delete_phase(jid, "committing");
+                }
                 progress.step(0, total, format!("Permanently deleting '{sub_part}'..."));
                 self.storage_delete_keys_with_progress(
                     token,
@@ -5128,6 +5258,9 @@ impl SupabaseBackend {
                         ],
                     );
                     let _ = self.rest_delete(token, "files", &[("id", in_list)]);
+                }
+                if let Some(qm) = del_queue {
+                    qm.clear_delete();
                 }
                 let disp_name = sub_part
                     .rsplit('/')
@@ -5160,12 +5293,16 @@ impl SupabaseBackend {
                     .map(|f| f.storage_key.clone())
                     .collect();
 
+                let del_job_id = del_queue.map(|qm| qm.save_delete(&folder.name, files.len()).id);
+                let del_ctx = del_queue.zip(del_job_id.as_deref());
+
                 // Phase 1: Soft-Delete (move to Google Drive Trash first — 100% undoable on Cancel)
                 let (cancelled_soft, trashed_items) = self.gdrive_soft_trash_cancelable(
                     token,
                     &keys,
                     progress,
                     &format!("Trashing '{}'", folder.name),
+                    del_ctx,
                 );
                 if cancelled_soft {
                     self.gdrive_untrash_with_progress(
@@ -5174,6 +5311,9 @@ impl SupabaseBackend {
                         progress,
                         &format!("Restoring '{}'", folder.name),
                     );
+                    if let Some(qm) = del_queue {
+                        qm.clear_delete();
+                    }
                     return Err(CANCELLED_ERR.to_string());
                 }
 
@@ -5181,11 +5321,17 @@ impl SupabaseBackend {
                 if trashed_items.is_empty() {
                     progress.step(0, total, format!("Preparing to delete '{}' (click Cancel to keep all files)...", folder.name));
                     if progress.sleep_cancelable(2) {
+                        if let Some(qm) = del_queue {
+                            qm.clear_delete();
+                        }
                         return Err(CANCELLED_ERR.to_string());
                     }
                 }
 
                 // Phase 2: Commit permanent delete
+                if let Some((qm, jid)) = del_ctx {
+                    qm.set_delete_phase(jid, "committing");
+                }
                 progress.step(0, total, "Permanently removing files from cloud storage...");
                 self.storage_delete_keys_with_progress(
                     token,
@@ -5221,6 +5367,9 @@ impl SupabaseBackend {
                 progress.step(files.len() + 1, total, &folder.name);
 
                 self.rest_delete(token, "folders", &[("id", format!("eq.{}", folder.id))])?;
+                if let Some(qm) = del_queue {
+                    qm.clear_delete();
+                }
                 progress.step(total, total, &folder.name);
 
                 Ok(DeleteResult {
